@@ -7,7 +7,7 @@
   import Icon from "$lib/components/Icon.svelte";
   import { i18n } from "$lib/i18n.svelte";
   import { failureReason } from "$lib/failureReason";
-  import { fileBeatsEmptyCopy, fingerprint, resolveSetAside, type SetAsideWork } from "$lib/setAside";
+  import { fingerprint, resolveSetAside, type SetAsideWork } from "$lib/setAside";
   import { sampleChapter } from "$lib/sampleChapter";
   import MarkdownHelp from "$lib/components/MarkdownHelp.svelte";
   import Preview from "$lib/components/Preview.svelte";
@@ -200,16 +200,7 @@
       // those changes still apply depends on what the file says now.
       const disk = await adapter.readBinaryFile(entry);
       const waiting = setAside.get(entry.path);
-      let { bytes, restored, dropped } = resolveSetAside(disk, waiting);
-      // An empty unsaved copy must not hide a chapter that still has words.
-      // Thrown away here so the next open doesn't pick it up again.
-      if (restored && fileBeatsEmptyCopy(unpackMariBundle(bytes).text, unpackMariBundle(disk).text)) {
-        bytes = disk;
-        restored = false;
-        dropped = false;
-        setAside.delete(entry.path);
-        persistSetAside();
-      }
+      const { bytes, restored, dropped } = resolveSetAside(disk, waiting);
       activeBase = fingerprint(disk);
       if (dropped) {
         // The file moved on under the unsaved copy, pulled from another
@@ -481,14 +472,6 @@
 
   async function confirmDiscardIfDirty(action: string): Promise<boolean> {
     rememberPlace();
-    // The stored words can be empty while the page still shows the chapter.
-    // Take the words off the page before deciding what to file away.
-    editorRef?.flushChapterHeader();
-    const latest = editorRef?.getValue();
-    if (latest !== undefined && latest !== text) {
-      text = latest;
-      dirty = true;
-    }
     if (!dirty) return true;
 
     if (!activePath) {
@@ -778,16 +761,15 @@
       // takes its contents with it, so this reaches underneath as well.
       pathGone(entry.path);
       sidebarRefreshKey++;
-      // Close the open chapter completely, including when a folder holding it
-      // is deleted. Clearing only the stored words left the page up, and the
-      // next click saved that empty chapter against the following one.
-      if (activePath && isWithin(activePath, entry.path)) {
-        resetDocumentExtras();
+      if (entry.kind === "file" && activePath === entry.path) {
         file = null;
         text = "";
         dirty = false;
         activePath = null;
-        documentOpen = false;
+        currentHighlights = [];
+        currentChunkHistory = {};
+        currentChunkNotes = {};
+        activeBundle = null;
         updateLastSession({ filePath: undefined });
       }
     } catch (error) {

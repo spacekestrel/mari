@@ -47,17 +47,6 @@ export interface Resolution {
   dropped: boolean;
 }
 
-/**
- * An unsaved copy with no words must not cover a file that still has them.
- *
- * Deleting the open chapter emptied the words Mari had stored, and that empty
- * chapter was then filed against the next one. The file on disk had not
- * changed, so the empty copy matched it and came back on every open.
- */
-export function fileBeatsEmptyCopy(savedText: string, fileText: string): boolean {
-  return savedText.length === 0 && fileText.length > 0;
-}
-
 /** Whether to open the file or the unsaved changes held against it. */
 export function resolveSetAside(disk: Uint8Array, waiting: SetAsideWork | undefined): Resolution {
   if (!waiting) return { bytes: disk, restored: false, dropped: false };

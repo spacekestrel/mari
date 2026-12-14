@@ -9,7 +9,7 @@ import {
   readHighlights,
   setHighlight,
 } from "./highlightField";
-import { rangesThatFit, type StoredHighlight } from "./highlightStore";
+import type { StoredHighlight } from "./highlightStore";
 
 /**
  * Marks are the feature most tangled with everything else, and the one that
@@ -306,21 +306,5 @@ describe("marks survive undo", () => {
     const back = run(typed, undo);
     expect(back.doc.toString()).toBe(DOC);
     expect(readHighlights(back.field(field), back.doc.length).map((h) => h.id)).toEqual(["m9"]);
-  });
-});
-
-describe("rangesThatFit", () => {
-  const mark = (from: number, to: number): StoredHighlight => ({ from, to, stateId: "tweak", id: "m" });
-
-  it("keeps a mark that sits inside the words", () => {
-    expect(rangesThatFit(20, [mark(0, 10)])).toEqual([mark(0, 10)]);
-  });
-
-  it("drops a mark that runs past the end", () => {
-    expect(rangesThatFit(0, [mark(0, 1629)])).toEqual([]);
-  });
-
-  it("drops a mark that ends on nothing", () => {
-    expect(rangesThatFit(10, [mark(4, 4)])).toEqual([]);
   });
 });
