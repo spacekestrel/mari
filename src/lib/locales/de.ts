@@ -71,7 +71,9 @@ export const de: Strings = {
     movedTo: (name) => `Nach ${name} verschoben`,
     couldntMove: (name) => `${name} lässt sich nicht verschieben`,
     fileChangedElsewhere: (name) =>
-      `${name} wurde anderswo geändert — die gespeicherte Datei wird gezeigt, die ungespeicherte Fassung verworfen`,
+      `${name} wurde anderswo geändert — die gespeicherte Datei wurde geöffnet, die ungespeicherte Fassung separat aufbewahrt`,
+    recovered: (name) => `${name} wurde von der Festplatte geöffnet, die beschädigte Kopie separat aufbewahrt`,
+    exportRecovery: "Sicherungskopie speichern unter…",
     couldntRename: (name) => `${name} lässt sich nicht umbenennen`,
     failure: (what, reason) => `${what} — ${reason}`,
   },

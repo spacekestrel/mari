@@ -84,7 +84,9 @@ export const ru: Strings = {
     movedTo: (name) => `Перемещено в ${name}`,
     couldntMove: (name) => `Не удалось переместить ${name}`,
     fileChangedElsewhere: (name) =>
-      `${name} изменён в другом месте — открыт файл с диска, несохранённая копия отброшена`,
+      `${name} изменён в другом месте — открыт файл с диска, несохранённая копия оставлена отдельно`,
+    recovered: (name) => `Открыт файл ${name} с диска, повреждённая копия сохранена отдельно`,
+    exportRecovery: "Сохранить резервную копию как…",
     couldntRename: (name) => `Не удалось переименовать ${name}`,
     failure: (what, reason) => `${what} — ${reason}`,
   },

@@ -1,3 +1,5 @@
+import { unpackMariBundle, type MariBundle } from "./mariBundle";
+
 /**
  * Deciding between a chapter's unsaved changes and the file on disk.
  *
@@ -9,7 +11,7 @@
  *
  * So work put aside records the state of the file it was based on. If the file
  * is still that one, the unsaved changes come back. If it isn't, the file wins
- * and the writer is told the copy was dropped rather than finding out by
+ * and the writer is told the copy was set aside rather than finding out by
  * saving over a newer chapter.
  */
 
@@ -45,6 +47,32 @@ export interface Resolution {
   restored: boolean;
   /** True when unsaved changes were dropped because the file had moved on. */
   dropped: boolean;
+}
+
+/**
+ * Never let an unreadable or empty draft hide a readable manuscript. Keep
+ * the original bytes for recovery: notes, cuts and unfinished rewrites may
+ * still be in an empty draft.
+ */
+export function readChapter(disk: Uint8Array, waiting?: SetAsideWork): {
+  bundle: MariBundle;
+  source: "disk" | "unsaved" | "changed" | "recovery";
+} {
+  const { restored, dropped } = resolveSetAside(disk, waiting);
+  if (!waiting || !restored) {
+    return { bundle: unpackMariBundle(disk), source: dropped ? "changed" : "disk" };
+  }
+  let draft: MariBundle;
+  try {
+    draft = unpackMariBundle(waiting.bytes);
+  } catch {
+    return { bundle: unpackMariBundle(disk), source: "recovery" };
+  }
+  if (!draft.text.length) {
+    const original = unpackMariBundle(disk);
+    if (original.text.length) return { bundle: original, source: "recovery" };
+  }
+  return { bundle: draft, source: "unsaved" };
 }
 
 /** Whether to open the file or the unsaved changes held against it. */

@@ -6,8 +6,10 @@ import { version } from "./package.json";
 const host = process.env.TAURI_DEV_HOST;
 
 // https://vite.dev/config/
-export default defineConfig(async () => ({
+export default defineConfig(async ({ mode }) => ({
   plugins: [sveltekit()],
+  // Component tests mount the client editor in jsdom.
+  resolve: mode === "test" ? { conditions: ["browser"] } : {},
 
   // The app needs to know which release it is, for the news card. Taken from
   // package.json so the version never becomes a second place to bump.

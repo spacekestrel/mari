@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, onDestroy, untrack } from "svelte";
+  import { mount, onMount, onDestroy, unmount, untrack } from "svelte";
   import {
     EditorView,
     keymap,
@@ -40,7 +40,6 @@
   import { copyText } from "$lib/clipboard";
   import {
     clearHighlightById,
-    clearHighlights,
     createHighlightField,
     highlightsFollowUndo,
     makeHighlightMark,
@@ -50,7 +49,6 @@
   import {
     activeWorkedField,
     bracketsFollowUndo,
-    clearWorked,
     clearWorkedById,
     coversWholeLine,
     createWorkedField,
@@ -64,6 +62,7 @@
     type StoredWorked,
   } from "$lib/workedMarks";
   import { setSpotlight, spotlightPassage } from "$lib/spotlight";
+  import { draftSlot, setDraftSlot } from "$lib/draftSlot";
   import { viewportIndicator, withAlpha, wrapLineIntoRows } from "$lib/minimapLayout";
   import { HIGHLIGHT_STATES } from "$lib/highlightStates";
   import type { ChunkVersion } from "$lib/chunkHistory";
@@ -85,14 +84,7 @@
     value: string;
     onChange: (text: string) => void;
     onHighlightsChange?: (highlights: HighlightRange[]) => void;
-    // Seeds the highlight decorations at construction time: the only way to
-    // get highlights into a *freshly built* view, as opposed to pendingHighlights
-    // below (which only applies to an already-mounted instance swapping files).
-    // Without this, any time this component gets torn down and rebuilt while a
-    // file is open (which normally only happens on a real file switch, but also
-    // happens on every dev-mode HMR reload of this file), the new view starts
-    // with zero highlights even though the file's saved ones were never touched,
-    // and the next Save/close would then persist that empty state over them.
+    // Each editor belongs to one document. Its words and marks arrive together.
     initialHighlights?: HighlightRange[];
     // Same rationale as initialHighlights: read once at construction so a
     // rebuilt instance (file switch or HMR) starts correctly seeded.
@@ -112,6 +104,9 @@
     onWorkedChange?: (worked: StoredWorked[]) => void;
     // Fired when a note is written or cleared (null = cleared).
     onChunkNoteChange?: (chunkId: string, note: string | null) => void;
+    /** Rewrites part-written and not yet put in, by passage id. */
+    initialChunkDrafts?: Record<string, string>;
+    onChunkDraftChange?: (chunkId: string, text: string | null) => void;
     // Focus mode wants nothing but the prose: no minimap, no highlight
     // colours, no chunk action icons. The minimap is removed outright rather
     // than hidden, which also stops it redrawing while you write.
@@ -129,10 +124,7 @@
     /** Passages taken out of the prose but kept in the file. */
     cuts?: MariCut[];
     onCutsChange?: (next: MariCut[]) => void;
-    // Where the writer was in this chapter, read once when this instance is
-    // built. Needed for the first chapter after launch: there's no editor yet
-    // for the caller to hand a position to, the same reason initialHighlights
-    // exists alongside setPendingHighlights.
+    // Where the writer was in this chapter when it was last open.
     initialPosition?: ViewPosition | null;
     /** Fired as the writer moves through the chapter, so the place can be kept. */
     onPlaceChange?: () => void;
@@ -168,6 +160,8 @@
     onChunkHistoryChange,
     initialChunkNotes = {},
     onChunkNoteChange,
+    initialChunkDrafts = {},
+    onChunkDraftChange,
     initialWorked = [],
     onWorkedChange,
     focusMode = false,
@@ -190,8 +184,9 @@
   let headerEl = $state<HTMLDivElement | undefined>();
   let chapterHeaderRef = $state<ChapterHeader | undefined>();
 
-  /** Commits a synopsis or plan still being typed. Called before saving. */
-  export function flushChapterHeader() {
+  /** Include open input boxes even when saving without moving focus. */
+  export function flushInputs() {
+    commitNote();
     chapterHeaderRef?.flush();
   }
   const showHeader = $derived(!plain && !focusMode);
@@ -214,6 +209,42 @@
     }
     const gutter = labelWidth ? labelWidth + PROSE_GUTTER_MIN * 2 : PROSE_GUTTER_MIN;
     container.style.setProperty("--prose-gutter", `${gutter}px`);
+    syncProseBleed();
+  }
+
+  /**
+   * How much empty room lies to the right of the text column, for anything
+   * that wants to be wider than the prose.
+   *
+   * The drafting panel uses it when comparing two wordings: half a sixty-
+   * character column each leaves both too narrow to read. Measured rather than
+   * guessed, and stopped short of the minimap, so a narrow window simply gets
+   * no extra width instead of pushing the panel under something.
+   */
+  let bleedFrame = 0;
+
+  /**
+   * Measured now and again on the next frame. The now is for every later call,
+   * when the column is already settled; the frame after is for the one at
+   * startup, where the column has not been laid out yet and reads as the full
+   * width of the window, leaving no room beside it and nothing to ask again.
+   */
+  function syncProseBleed() {
+    measureProseBleed();
+    if (bleedFrame) return;
+    bleedFrame = requestAnimationFrame(() => {
+      bleedFrame = 0;
+      measureProseBleed();
+    });
+  }
+
+  function measureProseBleed() {
+    if (!container || !view) return;
+    const scroller = view.scrollDOM.getBoundingClientRect();
+    const content = view.contentDOM.getBoundingClientRect();
+    const limit = minimapCanvas ? minimapCanvas.getBoundingClientRect().left : scroller.right;
+    const room = Math.max(0, Math.floor(limit - content.right - PROSE_GUTTER_MIN));
+    container.style.setProperty("--prose-bleed", `${room}px`);
   }
 
   let container: HTMLDivElement;
@@ -359,15 +390,6 @@
   // would lose the scroll position and the undo history.
   const paragraphCompartment = new Compartment();
 
-  /**
-   * Undo history, held in a compartment so loading another chapter can throw
-   * it away. One editor serves every document, and without this the history
-   * spanned all of them: pressing undo in a chapter could put back the text of
-   * the one opened before it, and saving after that would write the wrong
-   * chapter over the right one.
-   */
-  const historyCompartment = new Compartment();
-
   // The empty-document prompt is the one piece of Mari's own text living
   // inside CodeMirror, so it needs a compartment of its own to follow a
   // language change without the editor being torn down and rebuilt.
@@ -396,21 +418,15 @@
   // Serializing the whole document to a string is O(doc length); doing it on every
   // keystroke is what made typing scale badly with file size (fine at a few KB,
   // 10-25ms+ per keystroke at a couple hundred KB). Debounce it so typing itself
-  // never blocks on it, and `lastEmitted` lets the sync-effect below skip a second
-  // redundant serialization by comparing strings instead of re-deriving one.
+  // never blocks on it. Saving and leaving a chapter read the view directly.
   let syncTimeout: ReturnType<typeof setTimeout> | undefined;
-  // Deliberately a one-time snapshot of the initial prop, not a reactive
-  // binding: every later update goes through explicit assignment, not prop
-  // tracking.
-  let lastEmitted: string = untrack(() => value);
 
   function scheduleSync() {
     if (syncTimeout) clearTimeout(syncTimeout);
     syncTimeout = setTimeout(() => {
       syncTimeout = undefined;
       if (!view) return;
-      lastEmitted = view.state.doc.toString();
-      onChange(lastEmitted);
+      onChange(view.state.doc.toString());
       scheduleMinimapDraw();
     }, 200);
   }
@@ -423,8 +439,7 @@
       clearTimeout(syncTimeout);
       syncTimeout = undefined;
     }
-    lastEmitted = view ? view.state.doc.toString() : value;
-    return lastEmitted;
+    return view ? view.state.doc.toString() : value;
   }
 
   // Same one-time read as initialChunkHistory and initialChunkNotes below: the
@@ -437,27 +452,12 @@
     return readHighlights(view.state.field(highlightField), view.state.doc.length);
   }
 
-  // Debounced like the content sync, and for the same reason: this is only ever
-  // triggered by a deliberate menu click, not a keystroke, so 500ms of slack costs
-  // nothing but avoids a redundant persist if the user is clicking through several
-  // states in a row.
-  let highlightsSyncTimeout: ReturnType<typeof setTimeout> | undefined;
-  function scheduleHighlightsSync() {
-    if (!onHighlightsChange) return;
-    if (highlightsSyncTimeout) clearTimeout(highlightsSyncTimeout);
-    highlightsSyncTimeout = setTimeout(() => {
-      highlightsSyncTimeout = undefined;
-      onHighlightsChange?.(extractHighlights());
-    }, 500);
+  // A single mark may be the only change before switching chapters.
+  function syncHighlights() {
+    onHighlightsChange?.(extractHighlights());
   }
 
-  // For callers (Save, file-switch, app close) that need the current highlight
-  // set flushed immediately rather than waiting on the debounce.
   export function flushHighlights(): HighlightRange[] {
-    if (highlightsSyncTimeout) {
-      clearTimeout(highlightsSyncTimeout);
-      highlightsSyncTimeout = undefined;
-    }
     return extractHighlights();
   }
 
@@ -468,8 +468,6 @@
     return readWorked(view.state.field(workedField), view.state.doc.length);
   }
 
-  // Not debounced like the highlights: a bracket appears on a deliberate
-  // Replace, which happens once and is worth recording straight away.
   function syncWorked() {
     onWorkedChange?.(extractWorked());
   }
@@ -479,31 +477,8 @@
     return extractWorked();
   }
 
-  // Same idea as pendingHighlights, for the other file's brackets.
-  let pendingWorked: StoredWorked[] | null = null;
-  export function setPendingWorked(worked: StoredWorked[]) {
-    pendingWorked = worked;
-  }
-
-  // Set by the caller just before it changes `value` to a different file's
-  // content; consumed inside the value-sync effect below so the freshly-loaded
-  // document and its restored highlights land in the same transaction: no
-  // window where the doc exists without its highlights or vice versa.
-  let pendingHighlights: HighlightRange[] | null = null;
-  export function setPendingHighlights(highlights: HighlightRange[]) {
-    pendingHighlights = highlights;
-  }
-
-  // Same idea as pendingHighlights, for the other file's chunk history.
-  let pendingChunkHistory: Record<string, ChunkVersion[]> | null = null;
-  export function setPendingChunkHistory(history: Record<string, ChunkVersion[]>) {
-    pendingChunkHistory = history;
-  }
-
-  // ...and for its notes.
-  let pendingChunkNotes: Record<string, string> | null = null;
-  export function setPendingChunkNotes(notes: Record<string, string>) {
-    pendingChunkNotes = notes;
+  function safePosition(offset: number, length: number) {
+    return Number.isInteger(offset) ? Math.max(0, Math.min(offset, length)) : 0;
   }
 
   /**
@@ -525,7 +500,7 @@
       if (!view) return;
       // The line that was at the top goes back to the top, not the caret,
       // which may be nowhere near where they were reading.
-      const target = Math.min(place.top ?? place.cursor, view.state.doc.length);
+      const target = safePosition(place.top ?? place.cursor, view.state.doc.length);
       view.dispatch({ effects: EditorView.scrollIntoView(target, { y: "start" }) });
     };
     setTimeout(goThere, 50);
@@ -551,14 +526,6 @@
     // offset, so it stays right whatever the line heights are.
     const top = view.posAtCoords({ x: box.left + 8, y: box.top + 4 }, false);
     return { cursor: view.state.selection.main.head, top };
-  }
-
-  // Same idea as the pending highlights: set before the caller swaps `value`,
-  // so the place is restored in step with the document rather than a tick
-  // later, which would show the top of the chapter first and then jump.
-  let pendingPosition: ViewPosition | null = null;
-  export function setPendingPosition(position: ViewPosition | null) {
-    pendingPosition = position;
   }
 
   function applyHighlight(stateId: string | null) {
@@ -602,7 +569,7 @@
       // back while the mark stayed cleared: half the action reversed.
       annotations: notUndoable,
     });
-    scheduleHighlightsSync();
+    syncHighlights();
     if (clearBrackets.length > 0) syncWorked();
     drawMinimap();
     updateActiveChunk();
@@ -624,6 +591,24 @@
   // Short "what needs doing here" notes, keyed by chunk id so they survive
   // edits to the surrounding text.
   let chunkNotes = $state<Record<string, string>>(untrack(() => initialChunkNotes));
+
+  /**
+   * Rewrites still being written, by passage id.
+   *
+   * Held here as well as in the chapter's file so the panel can be handed its
+   * draft back the moment it reopens, without waiting on a save.
+   */
+  let chunkDrafts = $state<Record<string, string>>(untrack(() => initialChunkDrafts));
+
+  /** Keeps a passage's part-written rewrite, or forgets it once there isn't one. */
+  function keepChunkDraft(chunkId: string, text: string | null) {
+    if ((chunkDrafts[chunkId] ?? null) === text) return;
+    const next = { ...chunkDrafts };
+    if (text) next[chunkId] = text;
+    else delete next[chunkId];
+    chunkDrafts = next;
+    onChunkDraftChange?.(chunkId, text);
+  }
   let notePopover = $state<{ chunk: ActiveChunk; draft: string; left: number; top: number } | null>(null);
   let notePopoverEl = $state<HTMLDivElement | undefined>();
 
@@ -957,7 +942,11 @@
       // kept here it is gone.
       stateId: chunk.stateId,
     });
-    scheduleHighlightsSync();
+    syncHighlights();
+    // The draft is in the chapter now, so there is nothing part-written left
+    // to come back to. Left behind, reopening the passage would offer the
+    // wording it already has as though it were still unfinished.
+    keepChunkDraft(chunk.id, null);
     drawMinimap();
     draftPanel = null;
   }
@@ -1507,7 +1496,7 @@
     // Same as the other two operations that retire a highlight: say so, and
     // repaint. Left to the ordinary edit debounce, the minimap went on showing
     // the passage's colour after the passage itself had gone.
-    scheduleHighlightsSync();
+    syncHighlights();
     drawMinimap();
   }
 
@@ -1630,7 +1619,7 @@
       state: EditorState.create({
         doc: value,
         extensions: [
-          historyCompartment.of(history()),
+          history(),
           /**
            * The editor draws the cursor itself rather than leaving it to the
            * system. WebKitGTK, which is what the app runs on, sometimes fails
@@ -1656,6 +1645,8 @@
           // Holds the chapter back around the passage the drafting panel has
           // open; does nothing at all until one is.
           spotlightPassage(),
+          // Lets the drafting panel stand in the passage's own place.
+          draftSlot(),
           // Both of these teach the history how to put marks and brackets back
           // when an edit that destroyed them is undone.
           highlightsFollowUndo(highlightField),
@@ -1876,7 +1867,7 @@
 
     const startAt = untrack(() => initialPosition);
     if (startAt) {
-      view.dispatch({ selection: { anchor: Math.min(startAt.cursor, view.state.doc.length) } });
+      view.dispatch({ selection: { anchor: safePosition(startAt.cursor, view.state.doc.length) } });
       scrollToPlace(startAt);
     }
   });
@@ -1889,83 +1880,12 @@
     if (syncTimeout) clearTimeout(syncTimeout);
     cancelScheduledMinimapDraw();
     minimapResizeObserver?.disconnect();
-    if (highlightsSyncTimeout) clearTimeout(highlightsSyncTimeout);
+    clearTimeout(hoverClearTimeout);
+    clearTimeout(copiedDocumentTimer);
     if (scrollHandlerRef) view?.scrollDOM.removeEventListener("scroll", scrollHandlerRef);
     placementDismiss?.();
     view?.destroy();
-  });
-
-  // Keep the editor in sync when `value` is replaced from outside (e.g. opening a
-  // file), but not when `value` just changed because we ourselves emitted it via
-  // scheduleSync/getValue, which is why this compares against `lastEmitted` instead
-  // of re-deriving the doc string (that comparison alone was the second O(n) cost
-  // stacking on every keystroke, on top of the one in scheduleSync).
-  $effect(() => {
-    if (view && value !== lastEmitted) {
-      // A pending debounced sync belongs to whatever content was live before this
-      // external replacement; letting it fire later would stomp the new content.
-      if (syncTimeout) {
-        clearTimeout(syncTimeout);
-        syncTimeout = undefined;
-      }
-      isLargeDoc = value.length > LARGE_DOC_THRESHOLD;
-      const restored = pendingHighlights ?? [];
-      pendingHighlights = null;
-      const restoredWorked = pendingWorked ?? [];
-      pendingWorked = null;
-      chunkHistoryMap = pendingChunkHistory ?? {};
-      pendingChunkHistory = null;
-      chunkNotes = pendingChunkNotes ?? {};
-      pendingChunkNotes = null;
-      const place = pendingPosition;
-      pendingPosition = null;
-      notePopover = null;
-      // A different file's chunks are gone from view either way; close
-      // anything referencing the old ones so nothing stale lingers.
-      draftPanel = null;
-      cancelPlacementMode();
-      view.dispatch({
-        changes: { from: 0, to: view.state.doc.length, insert: value },
-        // Clamped: the file may have been edited elsewhere since, and a cursor
-        // past the end would throw.
-        selection: place ? { anchor: Math.min(place.cursor, value.length) } : undefined,
-        // Swapping one chapter for another is not an edit to either of them.
-        // Recorded, it made undo restore the previous chapter's text into this
-        // one's file.
-        annotations: notUndoable,
-        effects: [
-          // And nothing recorded before this belongs to this document either,
-          // so the history starts empty rather than reaching back into the
-          // chapter that was open a moment ago.
-          historyCompartment.reconfigure(history()),
-          // Highlight ranges are plain offsets with no notion of "which file" they
-          // belong to. Without this they'd silently reapply to whatever text now
-          // occupies those same offsets in the newly-loaded document. Restoring
-          // (if the caller set pendingHighlights) happens in this same transaction
-          // so the document and its highlights are never out of sync for a tick.
-          clearHighlights.of(null),
-          // Brackets are plain offsets too, with the same problem: left in
-          // place they would stand in the margin of the next chapter, against
-          // whatever prose happened to land on those offsets.
-          clearWorked.of(null),
-          languageCompartment.reconfigure(languageExtensions(value.length)),
-          ...restored.map((h) => setHighlight.of({ from: h.from, to: h.to, stateId: h.stateId, id: h.id })),
-          ...restoredWorked.map((w) => setWorked.of(w)),
-        ],
-      });
-      // Clearing the pending sync above isn't enough: the dispatch just made
-      // is itself a document change, so the update listener ran during it and
-      // armed a fresh one. Left alone it fires ~200ms later and reports this
-      // load back as an edit, which marks a freshly-opened file as unsaved.
-      if (syncTimeout) {
-        clearTimeout(syncTimeout);
-        syncTimeout = undefined;
-      }
-      lastEmitted = value;
-      if (place) scrollToPlace(place);
-      drawMinimap();
-      updateActiveChunk();
-    }
+    view = undefined;
   });
 
   // Re-reserve the prose's top padding whenever the header appears, disappears,
@@ -1986,6 +1906,61 @@
   // back blank until something redraws it.
   $effect(() => {
     if (!focusMode && !plain) drawMinimap();
+  });
+
+  /**
+   * Builds the drafting panel and stands it in the passage's place.
+   *
+   * Mounted by hand rather than written into this component's markup, because
+   * the editor has to lay it out: it is handed over as a piece of DOM for
+   * CodeMirror to put where the words were, so the prose above and below
+   * closes around it.
+   *
+   * Everything the panel needs is read once, untracked. The panel is built
+   * fresh for each passage and closes before any of it can change, and a
+   * rebuild mid-draft would throw away whatever had been typed.
+   */
+  $effect(() => {
+    const panel = draftPanel;
+    if (!view || !panel) {
+      view?.dispatch({ effects: setDraftSlot.of(null) });
+      return;
+    }
+
+    const host = document.createElement("div");
+    host.className = "cm-draft-slot";
+    // Not part of the prose: the editor must not try to edit inside it.
+    host.contentEditable = "false";
+
+    const app = mount(DraftPanel, {
+      target: host,
+      props: untrack(() => ({
+        originalText: panel.originalText,
+        stateId: panel.chunk.stateId,
+        history: chunkHistoryMap[panel.chunk.id] ?? [],
+        startMode: (panel.chunk.action === "terminal" ? "history" : "write") as "history" | "write",
+        onReplace: handleDraftReplace,
+        onClose: () => (draftPanel = null),
+        // The box opens on whatever was left in it last time, and every
+        // change goes straight back, so closing the panel or the chapter is
+        // never what loses a rewrite.
+        savedDraft: chunkDrafts[panel.chunk.id] ?? null,
+        onDraftChange: (text: string | null) => keepChunkDraft(panel.chunk.id, text),
+        // The panel is part of the chapter's layout, so the editor has to
+        // re-measure when it grows or the prose below it sits in the wrong place.
+        onResize: () => view?.requestMeasure(),
+      })),
+    });
+
+    view.dispatch({
+      effects: setDraftSlot.of({ from: panel.chunk.from, to: panel.chunk.to, dom: host }),
+    });
+    syncProseBleed();
+
+    return () => {
+      view?.dispatch({ effects: setDraftSlot.of(null) });
+      unmount(app);
+    };
   });
 
   /**
@@ -2202,17 +2177,6 @@
     class="placement-indicator"
     style="left: {placementIndicatorPos.left}px; top: {placementIndicatorPos.top}px; width: {placementIndicatorPos.width}px;"
   ></div>
-{/if}
-
-{#if draftPanel}
-  <DraftPanel
-    originalText={draftPanel.originalText}
-    stateId={draftPanel.chunk.stateId}
-    history={chunkHistoryMap[draftPanel.chunk.id] ?? []}
-    startMode={draftPanel.chunk.action === "terminal" ? "history" : "write"}
-    onReplace={handleDraftReplace}
-    onClose={() => (draftPanel = null)}
-  />
 {/if}
 
 <style>

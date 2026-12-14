@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { fingerprint, resolveSetAside, type SetAsideWork } from "./setAside";
+import { fingerprint, readChapter, resolveSetAside, type SetAsideWork } from "./setAside";
+import { packMariBundle, unpackMariBundle } from "./mariBundle";
 
 const bytes = (...values: number[]) => new Uint8Array(values);
 
@@ -28,6 +29,37 @@ describe("fingerprint", () => {
   it("stays inside 32 bits however long the file is", () => {
     const long = new Uint8Array(100_000).map((_, i) => i % 251);
     expect(fingerprint(long)).toMatch(/^[0-9a-z]+-[0-9a-z]+$/);
+  });
+});
+
+describe("readChapter", () => {
+  const chapter = (text: string) => packMariBundle({ text, highlights: [], notes: {}, history: {} });
+  const disk = chapter("The chapter is still here.");
+
+  it("shows the file without destroying a draft inside an empty copy", () => {
+    const damaged = packMariBundle({
+      text: "", highlights: [{ from: 0, to: 1629, id: "old", stateId: "rewrite" }],
+      notes: {}, history: {}, drafts: { old: "Not lost" },
+    });
+    const waiting = { bytes: damaged, base: fingerprint(disk) };
+    const result = readChapter(disk, waiting);
+    expect(result.source).toBe("recovery");
+    expect(result.bundle.text).toBe("The chapter is still here.");
+    expect(unpackMariBundle(waiting.bytes).drafts.old).toBe("Not lost");
+  });
+
+  it("does not let a broken zip hide the manuscript", () => {
+    const result = readChapter(disk, { bytes: bytes(1, 2, 3), base: fingerprint(disk) });
+    expect(result.source).toBe("recovery");
+    expect(result.bundle.text).toBe("The chapter is still here.");
+  });
+
+  it("restores a real edit, including a blank chapter with notes", () => {
+    const result = readChapter(disk, { bytes: chapter("A rewrite."), base: fingerprint(disk) });
+    expect(result.bundle.text).toBe("A rewrite.");
+    const blank = chapter("");
+    const notes = packMariBundle({ text: "", notes: { a: "Idea" }, highlights: [], history: {} });
+    expect(readChapter(blank, { bytes: notes, base: fingerprint(blank) }).bundle.notes.a).toBe("Idea");
   });
 });
 

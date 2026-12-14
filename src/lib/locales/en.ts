@@ -82,7 +82,9 @@ export const en = {
     /** How a failure and the reason the OS gave are joined into one line. */
     /** A chapter that changed on disk while unsaved changes waited for it. */
     fileChangedElsewhere: (name: string) =>
-      `${name} changed elsewhere — showing the saved file, unsaved copy dropped`,
+      `${name} changed elsewhere — opened the saved file and kept the unsaved copy separately`,
+    recovered: (name: string) => `Opened ${name} from disk and kept the damaged copy separately`,
+    exportRecovery: "Save recovery copy as…",
     couldntRename: (name: string) => `Couldn't rename ${name}`,
     failure: (what: string, reason: string) => `${what} — ${reason}`,
   },

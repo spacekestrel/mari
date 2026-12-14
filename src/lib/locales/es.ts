@@ -71,7 +71,9 @@ export const es: Strings = {
     movedTo: (name) => `Movido a ${name}`,
     couldntMove: (name) => `No se pudo mover ${name}`,
     fileChangedElsewhere: (name) =>
-      `${name} cambió en otro sitio — se muestra el archivo guardado y se descarta la copia sin guardar`,
+      `${name} cambió en otro sitio — se abrió el archivo guardado y se conservó la copia sin guardar por separado`,
+    recovered: (name) => `Se abrió ${name} desde el disco y se conservó la copia dañada por separado`,
+    exportRecovery: "Guardar copia de recuperación como…",
     couldntRename: (name) => `No se pudo cambiar el nombre de ${name}`,
     failure: (what, reason) => `${what} — ${reason}`,
   },

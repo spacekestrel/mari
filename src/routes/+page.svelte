@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { SvelteMap } from "svelte/reactivity";
   import ConfirmDialog from "$lib/components/ConfirmDialog.svelte";
   import ContextMenu from "$lib/components/ContextMenu.svelte";
   import Editor, { type HighlightRange } from "$lib/components/Editor.svelte";
@@ -7,7 +8,7 @@
   import Icon from "$lib/components/Icon.svelte";
   import { i18n } from "$lib/i18n.svelte";
   import { failureReason } from "$lib/failureReason";
-  import { fingerprint, resolveSetAside, type SetAsideWork } from "$lib/setAside";
+  import { fingerprint, readChapter, type SetAsideWork } from "$lib/setAside";
   import { sampleChapter } from "$lib/sampleChapter";
   import MarkdownHelp from "$lib/components/MarkdownHelp.svelte";
   import Preview from "$lib/components/Preview.svelte";
@@ -29,7 +30,7 @@
   import { inferWorked, type StoredWorked } from "$lib/workedMarks";
   import {
     packMariBundle,
-    unpackMariBundle,
+    type MariBundle,
     isMariFile,
     MARI_EXTENSION,
     MARI_FORMAT_VERSION,
@@ -46,6 +47,11 @@
   let editorRef = $state<Editor | undefined>();
   let text = $state("");
   let dirty = $state(false);
+  let revision = 0;
+  function markDirty() {
+    revision++;
+    dirty = true;
+  }
   let distractionFree = $state(false);
   let statusMessage = $state("");
 
@@ -66,6 +72,8 @@
   let currentChunkHistory = $state<Record<string, ChunkVersion[]>>({});
   // Seeds a freshly-(re)constructed Editor instance's per-chunk notes.
   let currentChunkNotes = $state<Record<string, string>>({});
+  // ...and the rewrites it had part-written but not yet put in.
+  let currentChunkDrafts = $state<Record<string, string>>({});
   // Set while a `.mari` bundle is the open document. Carries the parts this
   // build doesn't recognise so saving preserves them rather than stripping
   // whatever a newer version wrote.
@@ -78,6 +86,10 @@
    * name, nowhere on disk) invites writing into something that can't be saved.
    */
   let documentOpen = $state(false);
+  // Identity changes on every open, even for identical text or a reopened
+  // path. Renaming and saving the same document leave its editor alone.
+  let documentId = $state(0);
+  let openRequest = 0;
   // Passages cut out of the prose but kept against the file.
   let currentCuts = $state<MariCut[]>([]);
   // Passages already reworked, which carry a bracket in the margin. Seeds a
@@ -119,29 +131,21 @@
     return () => document.removeEventListener("fullscreenchange", handleFullscreenChange);
   });
 
-  /**
-   * Keeps unsaved work on the way out rather than asking about it. The window
-   * closes either way: everything not yet saved is put by, and comes back
-   * next launch exactly as it was.
-   *
-   * Registering this listener makes Tauri route every close through JS,
-   * including the titlebar's X, which calls `close()`, and the wrapper then
-   * calls `destroy()` itself when the event isn't prevented, which is why the
-   * window needs `core:window:allow-destroy`.
-   */
+  // Tauri waits for this handler before closing. Don't file a newer edit
+  // against the old disk contents or close if we couldn't keep the edit.
   onMount(() => {
     if (!runningInTauri) return;
     let unlisten: (() => void) | undefined;
     let disposed = false;
 
     import("@tauri-apps/api/window").then(async ({ getCurrentWindow }) => {
-      const off = await getCurrentWindow().onCloseRequested(() => {
-        // Synchronous on purpose: the window closes as soon as this returns.
+      const off = await getCurrentWindow().onCloseRequested(async (event) => {
+        while (pendingSave) await pendingSave;
         rememberPlace();
-        if (hasUnsavedWork() && activePath && isMariFile(displayName)) {
+        if (collectEdits() && activePath && isMariFile(displayName)) {
           setAside.set(activePath, { bytes: buildBundle(), base: activeBase });
         }
-        persistSetAside();
+        if (!persistSetAside()) event.preventDefault();
       });
       if (disposed) off();
       else unlisten = off;
@@ -153,92 +157,79 @@
     };
   });
 
-  /**
-   * True if anything would be lost by closing now. `dirty` alone isn't enough:
-   * the editor debounces its content sync, and a synopsis or plan still being
-   * typed hasn't been handed over yet, so settle both before deciding.
-   */
-  function hasUnsavedWork(): boolean {
-    editorRef?.flushChapterHeader();
+  // Flushing a header can itself ask for a save. Include it in this
+  // snapshot instead of starting a second write.
+  let flushing = false;
+  function collectEdits(): boolean {
+    if (!documentOpen) return false;
+    flushing = true;
+    try {
+      editorRef?.flushInputs();
+    } finally {
+      flushing = false;
+    }
     const latest = editorRef?.getValue();
     if (latest !== undefined && latest !== text) {
-      text = latest;
-      dirty = true;
+      onChange(latest);
     }
-    // Chapters you moved away from without saving count too, since they only
-    // exist in memory, so closing would take them with it.
-    return dirty || setAside.size > 0;
+    return dirty;
   }
 
-  /**
-   * Plain `.md` / `.txt` files carry no marks, notes or history; those live
-   * inside `.mari` files. Opening one therefore clears whatever the previous
-   * document had rather than loading anything.
-   */
-  function resetDocumentExtras() {
-    activeBundle = null;
-    currentHighlights = [];
-    editorRef?.setPendingHighlights([]);
-    currentChunkNotes = {};
-    editorRef?.setPendingChunkNotes({});
-    currentChunkHistory = {};
-    editorRef?.setPendingChunkHistory({});
-    currentSynopsis = emptySynopsis();
-    currentCuts = [];
-    currentWorked = [];
-    editorRef?.setPendingWorked([]);
-  }
-
-  /**
-   * Opens a file from the project tree. `.mari` entries are zips, so they're
-   * read as bytes and unpacked; anything else is plain text.
-   */
-  async function openEntry(entry: FsEntry) {
-    const adapter = await getFileSystemAdapter();
-    if (isMariFile(entry.name)) {
-      // The file is always read, even when there are changes waiting: whether
-      // those changes still apply depends on what the file says now.
-      const disk = await adapter.readBinaryFile(entry);
-      const waiting = setAside.get(entry.path);
-      const { bytes, restored, dropped } = resolveSetAside(disk, waiting);
-      activeBase = fingerprint(disk);
-      if (dropped) {
-        // The file moved on under the unsaved copy, pulled from another
-        // machine, most likely. Say so: the alternative is the writer saving
-        // an old chapter over a newer one without ever being told.
-        setAside.delete(entry.path);
-        persistSetAside();
-        flash(i18n.t.status.fileChangedElsewhere(entry.name), 6000);
-      }
-      // Both routes: the prop covers the first chapter after launch, when
-      // there's no editor yet; the setter covers every switch after that.
-      initialPlace = places.get(entry.path) ?? null;
-      editorRef?.setPendingPosition(initialPlace);
-      adoptBundle(unpackMariBundle(bytes), entry.name, entry.handle);
-      activePath = entry.path;
-      if (restored) dirty = true;
-      return;
-    }
-    // Word files are zips too, so they're read as bytes and converted to the
-    // Markdown the editor works in. Saving converts back the same way.
-    if (isDocxFile(entry.name)) {
-      const bytes = await adapter.readBinaryFile(entry);
-      const prose = docxToMarkdown(bytes);
-      file = { name: entry.name, content: prose, handle: entry.handle };
-      text = prose;
-      documentOpen = true;
-      dirty = false;
-      activePath = entry.path;
-      resetDocumentExtras();
-      return;
-    }
-    const opened = await adapter.readFile(entry);
-    file = opened;
-    text = opened.content;
-    documentOpen = true;
+  // Replace the whole chapter at once. Nothing is sent to the outgoing
+  // editor, and no part of it is reused to initialise the next one.
+  function showDocument(opened: OpenedFile | "new" | null, path: string | null, bundle?: MariBundle) {
+    const worked = bundle && !bundle.worked.length
+      ? inferWorked(bundle.text, bundle.highlights, bundle.history)
+      : bundle?.worked ?? [];
+    clearTimeout(rememberTimer);
+    documentId++;
+    file = opened === "new" ? null : opened;
+    text = file?.content ?? "";
+    activePath = path;
+    activeBase = null;
+    initialPlace = path ? places.get(path) ?? null : null;
+    activeBundle = bundle ? { manifest: bundle.manifest, unknownParts: bundle.unknownParts } : null;
+    currentHighlights = bundle?.highlights ?? [];
+    currentChunkNotes = bundle?.notes ?? {};
+    currentChunkDrafts = bundle?.drafts ?? {};
+    currentChunkHistory = bundle?.history ?? {};
+    currentSynopsis = bundle?.synopsis ?? emptySynopsis();
+    currentCuts = bundle?.cuts ?? [];
+    currentWorked = worked;
+    documentOpen = opened !== null;
     dirty = false;
-    activePath = entry.path;
-    resetDocumentExtras();
+    updateLastSession({ filePath: path ?? undefined });
+  }
+
+  // Read first, then collect the outgoing chapter's final keystrokes. Only
+  // the most recent click may replace the editor or the remembered path.
+  async function openEntry(entry: FsEntry, request: number) {
+    const adapter = await getFileSystemAdapter();
+    const data = await adapter.readBinaryFile(entry);
+    await openBytes(request, entry.name, entry.handle, entry.path, data);
+  }
+
+  async function openBytes(request: number, name: string, handle: unknown, path: string | null, data: Uint8Array) {
+    if (request !== openRequest || (path && isDeleting(path))) return;
+    if (!(await confirmDiscardIfDirty("open this file")) || request !== openRequest) return;
+    if (!isMariFile(name)) {
+      const content = isDocxFile(name) ? docxToMarkdown(data) : new TextDecoder().decode(data);
+      showDocument({ name, content, handle }, path);
+      return;
+    }
+    const waiting = path ? setAside.get(path) : undefined;
+    const { bundle, source } = readChapter(data, waiting);
+    showDocument({ name, content: bundle.text, handle }, path, bundle);
+    activeBase = fingerprint(data);
+    dirty = source === "unsaved";
+    if (path && waiting && (source === "recovery" || source === "changed")) {
+      // Move the original bytes, not a re-packed copy with missing parts.
+      setAside.set(recoveryPrefix(path) + fingerprint(waiting.bytes), waiting);
+      setAside.delete(path);
+      if (persistSetAside()) {
+        flash(source === "changed" ? i18n.t.status.fileChangedElsewhere(name) : i18n.t.status.recovered(name), 6000);
+      }
+    }
   }
 
   // Marks, notes and history are written when the `.mari` bundle is saved, so
@@ -248,7 +239,17 @@
     if (note) next[chunkId] = note;
     else delete next[chunkId];
     currentChunkNotes = next;
-    dirty = true;
+    markDirty();
+  }
+
+  // A rewrite in progress is work like any other, so the chapter counts as
+  // changed while one is sitting in the box unfinished.
+  function handleChunkDraftChange(chunkId: string, text: string | null) {
+    const next = { ...currentChunkDrafts };
+    if (text) next[chunkId] = text;
+    else delete next[chunkId];
+    currentChunkDrafts = next;
+    markDirty();
   }
 
   function handleChunkHistoryChange(chunkId: string, version: ChunkVersion) {
@@ -256,23 +257,25 @@
       ...currentChunkHistory,
       [chunkId]: [...(currentChunkHistory[chunkId] ?? []), version],
     };
-    dirty = true;
+    markDirty();
   }
 
   // A bracket appearing is a change to the file, same as a highlight: the
   // writer has recorded something they'll want back next time they open it.
   function handleWorkedChange(worked: StoredWorked[]) {
     currentWorked = worked;
-    dirty = true;
+    markDirty();
   }
 
   function handleHighlightsChange(highlights: HighlightRange[]) {
     currentHighlights = highlights;
-    dirty = true;
+    markDirty();
   }
 
   async function restoreLastSession() {
+    const request = ++openRequest;
     const adapter = await getFileSystemAdapter();
+    if (request !== openRequest) return;
     // Browsers can't silently regain access to files across restarts, so there
     // is never anything to restore there.
     const last = adapter.kind === "tauri" ? getLastSession() : null;
@@ -291,8 +294,9 @@
     if (last.filePath) {
       try {
         const entry: FsEntry = { name: basename(last.filePath), path: last.filePath, kind: "file", handle: last.filePath };
-        await openEntry(entry);
+        await openEntry(entry, request);
       } catch (error) {
+        if (request !== openRequest) return;
         // Renamed, moved or deleted since last time. Starting empty is the
         // right outcome, but say so rather than looking like a lost document.
         console.warn("Couldn't reopen last file", error);
@@ -303,7 +307,7 @@
 
     // A remembered folder but no file in it, or the file has gone. Still
     // better to land on something readable than on nothing.
-    if (!documentOpen) openSample();
+    if (!documentOpen && request === openRequest) openSample();
   }
 
   const displayName = $derived(file?.name ?? i18n.t.document.untitled);
@@ -358,7 +362,7 @@
 
   function onChange(next: string) {
     text = next;
-    dirty = true;
+    markDirty();
   }
 
   /**
@@ -377,7 +381,41 @@
    * exactly as they were, still unsaved, and the file on disk is never touched.
    */
   const SET_ASIDE_KEY = "mari-unsaved-chapters";
-  const setAside = new Map<string, SetAsideWork>(loadSetAside());
+  const setAside = new SvelteMap<string, SetAsideWork>(loadSetAside());
+
+  // A file cannot have children, so these keys follow moves and renames
+  // without colliding with a real chapter. A normal save leaves them alone.
+  function recoveryPrefix(path: string) {
+    return `${path}/\0recovery:`;
+  }
+
+  const recovery = $derived.by(() => {
+    if (!activePath) return null;
+    for (const [key, work] of setAside) {
+      if (key.startsWith(recoveryPrefix(activePath))) {
+        return { key, work };
+      }
+    }
+    return null;
+  });
+
+  async function exportRecovery() {
+    const copy = recovery;
+    if (!copy) return;
+    const original = activePath;
+    const name = `${baseName}-recovery.mari`;
+    try {
+      const adapter = await getFileSystemAdapter();
+      const target = await adapter.chooseSaveTarget(["mari"], name);
+      if (!target || target.handle === original) return;
+      await adapter.saveBinary({ ...target, content: "" }, copy.work.bytes);
+      setAside.delete(copy.key);
+      persistSetAside();
+      flash(i18n.t.status.exported);
+    } catch (error) {
+      reportFailure(i18n.t.status.couldntExport, error);
+    }
+  }
 
   /**
    * Fingerprint of the open chapter as it stands on disk, so work put aside
@@ -389,13 +427,18 @@
     if (typeof localStorage === "undefined") return [];
     try {
       const stored = JSON.parse(localStorage.getItem(SET_ASIDE_KEY) ?? "{}");
-      return Object.entries(stored as Record<string, unknown>).map(([path, held]) => {
-        // Older versions stored the bytes alone, with no note of the file they
-        // were based on. Read them, but they can't be vouched for.
-        const encoded = typeof held === "string" ? held : (held as { bytes: string }).bytes;
-        const base = typeof held === "string" ? null : ((held as { base: string | null }).base ?? null);
-        return [path, { bytes: Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0)), base }];
-      });
+      const result: [string, SetAsideWork][] = [];
+      for (const [path, held] of Object.entries(stored)) {
+        try {
+          // Older versions stored just the bytes, with no fingerprint.
+          const item = typeof held === "string" ? { bytes: held, base: null } : held as { bytes: string; base: string | null };
+          result.push([path, { bytes: Uint8Array.from(atob(item.bytes), (c) => c.charCodeAt(0)), base: item.base ?? null }]);
+        } catch {
+          // One unreadable entry must not cost another chapter its draft.
+          continue;
+        }
+      }
+      return result;
     } catch {
       // Deliberately silent: unreadable backups only mean chapters open from
       // their files instead, which is what would have happened anyway.
@@ -438,6 +481,7 @@
 
   /** Notes where the writer is now, before the document is swapped out. */
   function rememberPlace() {
+    clearTimeout(rememberTimer);
     if (!activePath) return;
     const where = editorRef?.getViewPosition();
     if (!where) return;
@@ -453,8 +497,8 @@
     }
   }
 
-  function persistSetAside() {
-    if (typeof localStorage === "undefined") return;
+  function persistSetAside(): boolean {
+    if (typeof localStorage === "undefined") return false;
     try {
       const stored: Record<string, { bytes: string; base: string | null }> = {};
       for (const [path, work] of setAside) {
@@ -463,16 +507,21 @@
         stored[path] = { bytes: btoa(binary), base: work.base };
       }
       localStorage.setItem(SET_ASIDE_KEY, JSON.stringify(stored));
+      return true;
     } catch (error) {
       // Out of room, most likely. The chapter is still held in memory for this
       // session; say so rather than let the writer assume it's safe.
       reportFailure(i18n.t.status.couldntKeepUnsaved, error);
+      return false;
     }
   }
 
   async function confirmDiscardIfDirty(action: string): Promise<boolean> {
+    while (pendingSave) await pendingSave;
     rememberPlace();
-    if (!dirty) return true;
+    // The stored words can be empty while the page still shows the chapter.
+    // Save what is on the screen, the same way closing the window does.
+    if (!collectEdits()) return true;
 
     if (!activePath) {
       return new Promise((resolve) => {
@@ -482,7 +531,7 @@
 
     if (isMariFile(displayName)) {
       setAside.set(activePath, { bytes: buildBundle(), base: activeBase });
-      persistSetAside();
+      return persistSetAside();
     }
     return true;
   }
@@ -495,17 +544,9 @@
   }
 
   async function handleNew() {
-    if (!(await confirmDiscardIfDirty("start a new file"))) return;
-    file = null;
-    text = "";
-    // Asked for outright, so there's a document even though it has no file yet.
-    documentOpen = true;
-    dirty = false;
-    activePath = null;
-    // Everything the old chapter carried goes with it. Listing these by hand
-    // here is how cuts and the synopsis previously leaked into the new file.
-    resetDocumentExtras();
-    updateLastSession({ filePath: undefined });
+    const request = ++openRequest;
+    if (!(await confirmDiscardIfDirty("start a new file")) || request !== openRequest) return;
+    showDocument("new", null);
   }
 
   /**
@@ -517,28 +558,10 @@
    */
   function openSample() {
     const sample = sampleChapter(i18n.current);
-    resetDocumentExtras();
-    file = { name: sample.fileName, content: sample.text, handle: null };
-    text = sample.text;
-    activeBundle = { manifest: { format: "mari", version: MARI_FORMAT_VERSION }, unknownParts: {} };
-    currentHighlights = sample.highlights;
-    editorRef?.setPendingHighlights(sample.highlights);
-    currentChunkNotes = sample.notes;
-    editorRef?.setPendingChunkNotes(sample.notes);
-    currentChunkHistory = sample.history;
-    editorRef?.setPendingChunkHistory(sample.history);
-    // Worked out the same way an older file's are, so the sample shows a
-    // bracket wherever a real chapter in the same state would.
-    const sampleWorked = inferWorked(sample.text, sample.highlights, sample.history);
-    currentWorked = sampleWorked;
-    editorRef?.setPendingWorked(sampleWorked);
-    currentSynopsis = sample.synopsis;
-    currentCuts = sample.cuts;
-    documentOpen = true;
-    dirty = false;
-    activePath = null;
-    activeBase = null;
-    updateLastSession({ filePath: undefined });
+    showDocument({ name: sample.fileName, content: sample.text, handle: null }, null, {
+      ...sample, drafts: {}, worked: [], unknownParts: {},
+      manifest: { format: "mari", version: MARI_FORMAT_VERSION },
+    });
   }
 
   /** Every format Mari can open, in the order a writer is likely to want them. */
@@ -551,27 +574,14 @@
    * which of Mari's internal shapes it happens to be.
    */
   async function handleOpen() {
-    if (!(await confirmDiscardIfDirty("open another file"))) return;
+    const request = ++openRequest;
     try {
       const adapter = await getFileSystemAdapter();
       const picked = await adapter.openBinary(OPENABLE);
       if (!picked) return;
       const path = typeof picked.handle === "string" ? picked.handle : null;
 
-      if (isMariFile(picked.name)) {
-        adoptBundle(unpackMariBundle(picked.data), picked.name, picked.handle);
-      } else {
-        const prose = isDocxFile(picked.name)
-          ? docxToMarkdown(picked.data)
-          : new TextDecoder().decode(picked.data);
-        file = { name: picked.name, content: prose, handle: picked.handle };
-        text = prose;
-        documentOpen = true;
-        dirty = false;
-        resetDocumentExtras();
-      }
-      activePath = path;
-      if (path) updateLastSession({ filePath: path });
+      await openBytes(request, picked.name, picked.handle, path, picked.data);
     } catch (error) {
       reportFailure(i18n.t.status.couldntOpenFile, error);
     }
@@ -596,16 +606,21 @@
   }
 
   async function handleSelectFile(entry: FsEntry) {
-    if (!(await confirmDiscardIfDirty("open this file"))) return;
+    if (isDeleting(entry.path)) return;
+    const request = ++openRequest;
+    if (entry.path === activePath) {
+      while (pendingSave) await pendingSave;
+      if (request !== openRequest) return;
+    }
     try {
-      await openEntry(entry);
-      updateLastSession({ filePath: entry.path });
+      await openEntry(entry, request);
     } catch (error) {
-      reportFailure(i18n.t.status.couldntOpenFile, error);
+      if (request === openRequest) reportFailure(i18n.t.status.couldntOpenFile, error);
     }
   }
 
   async function handleCreateFile(dir: FsEntry, rawName: string) {
+    const request = ++openRequest;
     // New files are `.mari` unless an extension was typed explicitly.
     const name = /\.[^./\\]+$/.test(rawName) ? rawName : `${rawName}${MARI_EXTENSION}`;
     const adapter = await getFileSystemAdapter();
@@ -628,13 +643,7 @@
     }
     sidebarRefreshKey++;
 
-    if (!(await confirmDiscardIfDirty("open the new file"))) return;
-    try {
-      await openEntry(created);
-      updateLastSession({ filePath: created.path });
-    } catch (error) {
-      reportFailure(i18n.t.status.couldntOpenFile, error);
-    }
+    if (request === openRequest) await handleSelectFile(created);
   }
 
   /**
@@ -753,27 +762,33 @@
     }
   }
 
+  const deleting = new Set<string>();
+  function isDeleting(path: string) {
+    return [...deleting].some((ancestor) => isWithin(path, ancestor));
+  }
+
   async function performDelete(entry: FsEntry, parent: FsEntry) {
-    const adapter = await getFileSystemAdapter();
+    if (isDeleting(entry.path)) return;
+    deleting.add(entry.path);
+    ++openRequest;
     try {
+      while (pendingSave) await pendingSave;
+      const adapter = await getFileSystemAdapter();
       await adapter.deleteEntry(entry, parent);
       // Nothing filed under that path means anything now. Deleting a folder
       // takes its contents with it, so this reaches underneath as well.
       pathGone(entry.path);
       sidebarRefreshKey++;
-      if (entry.kind === "file" && activePath === entry.path) {
-        file = null;
-        text = "";
-        dirty = false;
-        activePath = null;
-        currentHighlights = [];
-        currentChunkHistory = {};
-        currentChunkNotes = {};
-        activeBundle = null;
-        updateLastSession({ filePath: undefined });
+      // Close the open chapter completely, including when a folder holding it
+      // is deleted. Clearing only the stored words left the page up, and the
+      // next click saved that empty chapter against the following one.
+      if (activePath && isWithin(activePath, entry.path)) {
+        showDocument(null, null);
       }
     } catch (error) {
       reportFailure(i18n.t.status.couldntDelete, error);
+    } finally {
+      deleting.delete(entry.path);
     }
   }
 
@@ -797,8 +812,7 @@
     performDelete(entry, parent);
   }
 
-  /** Guards against a save triggering itself; see saveThrough. */
-  let savingThrough = false;
+  let pendingSave: Promise<boolean> | null = null;
 
   /**
    * Writes the file now rather than waiting for Ctrl+S. Everything in the
@@ -809,45 +823,30 @@
   async function saveThrough() {
     // A document that's never been saved has nowhere to write yet, and a Save
     // As dialog mid-thought would be worse than waiting for the next save.
-    if (!file || !isMariFile(file.name)) return;
+    if (flushing || !file || file.handle == null || !isMariFile(file.name)) return;
 
-    // Saving flushes the header's open box, which reports the change, which
-    // lands back here. The save already in flight will pick it up, since it
-    // flushes before it packs, so the nested call has nothing left to do.
-    if (savingThrough) return;
-
-    savingThrough = true;
-    try {
-      // handleSave reports its own failure and leaves the document dirty when
-      // it fails, so a cut that didn't reach disk still shows as unsaved.
-      await handleSave();
-    } finally {
-      savingThrough = false;
-    }
+    await handleSave();
   }
 
   async function persistCuts(next: MariCut[]) {
     currentCuts = next;
-    dirty = true;
+    markDirty();
     await saveThrough();
   }
 
   async function persistChapter(next: MariSynopsis) {
     currentSynopsis = next;
-    dirty = true;
+    markDirty();
     await saveThrough();
   }
 
-  /** The current document packed as a `.mari` zip. */
+  /** Pack synchronously, immediately after collectEdits, before any await. */
   function buildBundle(): Uint8Array {
-    // A synopsis or plan still being typed hasn't reached `currentSynopsis`
-    // yet. Ctrl+S doesn't move focus, so without this the box's contents would
-    // be dropped and the file written out without them.
-    editorRef?.flushChapterHeader();
     return packMariBundle({
       text,
       highlights: editorRef?.flushHighlights() ?? currentHighlights,
       notes: currentChunkNotes,
+      drafts: currentChunkDrafts,
       history: currentChunkHistory,
       synopsis: currentSynopsis,
       cuts: currentCuts,
@@ -859,107 +858,58 @@
     });
   }
 
-  function adoptBundle(bundle: ReturnType<typeof unpackMariBundle>, name: string, handle: unknown) {
-    file = { name, content: bundle.text, handle };
-    text = bundle.text;
-    activeBundle = { manifest: bundle.manifest, unknownParts: bundle.unknownParts };
-    // A bundle carries its own metadata, so nothing is read from a sidecar.
-    currentHighlights = bundle.highlights;
-    editorRef?.setPendingHighlights(bundle.highlights);
-    currentChunkNotes = bundle.notes;
-    editorRef?.setPendingChunkNotes(bundle.notes);
-    currentChunkHistory = bundle.history;
-    editorRef?.setPendingChunkHistory(bundle.history);
-    currentSynopsis = bundle.synopsis;
-    currentCuts = bundle.cuts;
-    /**
-     * A chapter saved before brackets existed carries none. Where the file
-     * still says enough to place one (a highlight left on a passage that has
-     * earlier wordings under the same id), the bracket is worked out on
-     * opening, so an old chapter isn't left blank for work that was done.
-     *
-     * Only when the file has no brackets of its own. Once it has been saved
-     * since, what it says is the truth and nothing is second-guessed.
-     */
-    const worked = bundle.worked.length > 0
-      ? bundle.worked
-      : inferWorked(bundle.text, bundle.highlights, bundle.history);
-    currentWorked = worked;
-    editorRef?.setPendingWorked(worked);
-    documentOpen = true;
-    dirty = false;
-    activePath = typeof handle === "string" ? handle : null;
-  }
-  async function handleSaveAsMari(): Promise<boolean> {
-    text = editorRef?.getValue() ?? text;
+  // Keep writes in order. Switching and deleting wait for the file's new
+  // fingerprint before putting aside any edits made during the write.
+  async function handleSave(): Promise<boolean> {
+    const id = documentId;
+    while (pendingSave) await pendingSave;
+    if (!documentOpen || documentId !== id || (activePath && isDeleting(activePath))) return false;
+    pendingSave = saveCurrent(id);
     try {
-      const adapter = await getFileSystemAdapter();
-      const saved = await adapter.saveBinaryAs(buildBundle(), `${baseName}${MARI_EXTENSION}`);
-      if (!saved) return false; // dialog dismissed, not a failure
-      activeBundle ??= { manifest: { format: "mari", version: MARI_FORMAT_VERSION }, unknownParts: {} };
-      file = { ...saved, content: text };
-      activePath = typeof saved.handle === "string" ? saved.handle : activePath;
-      if (typeof saved.handle === "string") updateLastSession({ filePath: saved.handle });
-      dirty = false;
-      sidebarRefreshKey++;
-      flash(i18n.t.status.saved);
-      return true;
-    } catch (error) {
-      reportFailure(i18n.t.status.couldntSave, error);
-      return false;
+      return await pendingSave;
+    } finally {
+      pendingSave = null;
     }
   }
 
-  /** True if the document reached disk. Reports its own failure either way. */
-  async function handleSave(): Promise<boolean> {
-    // Editor debounces its content sync for typing performance, so `text` can lag
-    // behind by up to ~200ms; pull the true current content directly for saving.
-    text = editorRef?.getValue() ?? text;
-
-    // New documents are `.mari`, so an unsaved one goes straight to the bundle
-    // path rather than being written out as plain text under a .mari name. The
-    // sample chapter has a name but no file behind it, which is the same case:
-    // there is nowhere to write, so ask.
-    if (!file || file.handle == null) return handleSaveAsMari();
-
+  async function saveCurrent(id: number): Promise<boolean> {
     try {
       const adapter = await getFileSystemAdapter();
-
-      if (isMariFile(file.name)) {
-        activeBundle ??= { manifest: { format: "mari", version: MARI_FORMAT_VERSION }, unknownParts: {} };
+      if (id !== documentId) return false;
+      collectEdits();
+      const content = text;
+      const savedRevision = revision;
+      if (!file || file.handle == null || isMariFile(file.name)) {
         const written = buildBundle();
-        await adapter.saveBinary(file, written);
+        if (!file || file.handle == null) {
+          const saved = await adapter.saveBinaryAs(written, `${baseName}${MARI_EXTENSION}`);
+          if (!saved || id !== documentId) return false;
+          file = saved;
+          activePath = typeof saved.handle === "string" ? saved.handle : null;
+          if (activePath) updateLastSession({ filePath: activePath });
+          sidebarRefreshKey++;
+        } else {
+          await adapter.saveBinary(file, written);
+          if (id !== documentId) return false;
+        }
         // What is on disk is now this, so work put aside from here on is
         // measured against it rather than whatever was there when it opened.
         activeBase = fingerprint(written);
-        file = { ...file, content: text };
         if (activePath) {
           setAside.delete(activePath);
           persistSetAside();
         }
-        dirty = false;
         flash(i18n.t.status.saved);
-        return true;
+      } else {
+        const word = isDocxFile(file.name);
+        const marked = editorRef?.flushHighlights().length;
+        if (word) await adapter.saveBinary(file, markdownToDocx(content));
+        else await adapter.save(file, content);
+        if (id !== documentId) return false;
+        flash(!marked ? i18n.t.status.saved : word ? i18n.t.status.savedHighlightsNeedMari : i18n.t.status.savedMarksNeedMari);
       }
-
-      // A Word file saves back as Word. Like plain text it can only hold the
-      // prose, so say so rather than letting the highlights quietly vanish.
-      if (isDocxFile(file.name)) {
-        const kept = editorRef?.flushHighlights() ?? [];
-        await adapter.saveBinary(file, markdownToDocx(text));
-        file = { ...file, content: text };
-        dirty = false;
-        flash(kept.length > 0 ? i18n.t.status.savedHighlightsNeedMari : i18n.t.status.saved);
-        return true;
-      }
-
-      // Plain text file: the prose is saved, the extras aren't, so say so
-      // rather than letting marks quietly vanish when the document is reopened.
-      const marks = editorRef?.flushHighlights() ?? [];
-      await adapter.save(file, text);
-      file = { ...file, content: text };
-      dirty = false;
-      flash(marks.length > 0 ? i18n.t.status.savedMarksNeedMari : i18n.t.status.saved);
+      file = { ...file, content };
+      dirty = savedRevision !== revision;
       return true;
     } catch (error) {
       // The document stays dirty, so the unsaved dot remains and the close
@@ -978,11 +928,12 @@
    * to anything else says what stayed behind rather than losing it quietly.
    */
   async function handleSaveAs() {
-    text = editorRef?.getValue() ?? text;
+    const id = documentId;
     try {
       const adapter = await getFileSystemAdapter();
       const target = await adapter.chooseSaveTarget(OPENABLE, `${baseName}${MARI_EXTENSION}`);
-      if (!target) return; // dialog dismissed, not a failure
+      if (!target || id !== documentId) return;
+      collectEdits();
 
       let data: Uint8Array;
       if (isMariFile(target.name)) {
@@ -1148,34 +1099,38 @@
           <p class="hint">{i18n.t.document.nothingOpenHint}</p>
         </div>
       {:else}
-      <div class="pane" class:hidden={showPreview}>
-        <Editor
-          value={text}
-          {onChange}
-          onHighlightsChange={handleHighlightsChange}
-          initialHighlights={currentHighlights}
-          initialChunkHistory={currentChunkHistory}
-          onChunkHistoryChange={handleChunkHistoryChange}
-          initialChunkNotes={currentChunkNotes}
-          onChunkNoteChange={handleChunkNoteChange}
-          initialWorked={currentWorked}
-          onWorkedChange={handleWorkedChange}
-          focusMode={distractionFree}
-          plain={!isMariFile(displayName)}
-          initialPosition={initialPlace}
-          onPlaceChange={rememberPlaceSoon}
-          cuts={currentCuts}
-          onCutsChange={persistCuts}
-          chapter={currentSynopsis}
-          onChapterChange={persistChapter}
-          bind:this={editorRef}
-        />
-      </div>
-      {#if canPreview}
-        <div class="pane" class:hidden={!showPreview}>
-          <Preview {text} />
-        </div>
-      {/if}
+        {#key documentId}
+          <div class="pane" class:hidden={showPreview}>
+            <Editor
+              value={text}
+              {onChange}
+              onHighlightsChange={handleHighlightsChange}
+              initialHighlights={currentHighlights}
+              initialChunkHistory={currentChunkHistory}
+              onChunkHistoryChange={handleChunkHistoryChange}
+              initialChunkNotes={currentChunkNotes}
+              onChunkNoteChange={handleChunkNoteChange}
+              initialChunkDrafts={currentChunkDrafts}
+              onChunkDraftChange={handleChunkDraftChange}
+              initialWorked={currentWorked}
+              onWorkedChange={handleWorkedChange}
+              focusMode={distractionFree}
+              plain={!isMariFile(displayName)}
+              initialPosition={initialPlace}
+              onPlaceChange={rememberPlaceSoon}
+              cuts={currentCuts}
+              onCutsChange={persistCuts}
+              chapter={currentSynopsis}
+              onChapterChange={persistChapter}
+              bind:this={editorRef}
+            />
+          </div>
+          {#if canPreview}
+            <div class="pane" class:hidden={!showPreview}>
+              <Preview {text} />
+            </div>
+          {/if}
+        {/key}
       {/if}
       <button
         class="focus-fab"
@@ -1191,6 +1146,9 @@
 
   <footer class="status-bar">
     {#if documentOpen}
+      {#if recovery}
+        <button onclick={exportRecovery}>{i18n.t.status.exportRecovery}</button>
+      {/if}
       <span>{i18n.t.document.words(wordCount)}</span>
       <span>{i18n.t.document.characters(charCount)}</span>
     {/if}
@@ -1406,6 +1364,15 @@
     background: var(--color-surface);
     flex-shrink: 0;
     transition: background-color 0.15s ease, border-color 0.15s ease;
+  }
+
+  .status-bar button {
+    margin-right: auto;
+    border: none;
+    background: none;
+    color: var(--color-accent);
+    font: inherit;
+    cursor: pointer;
   }
 
   /* Focus mode is meant to read like the browser's own F11: real fullscreen,

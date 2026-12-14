@@ -1,6 +1,6 @@
 {
   "name": "mari",
-  "version": "0.6.4",
+  "version": "0.6.5",
   "description": "A free writing app.",
   "type": "module",
   "scripts": {
@@ -42,6 +42,7 @@
     "@sveltejs/kit": "^2.9.0",
     "@sveltejs/vite-plugin-svelte": "^5.0.0",
     "@tauri-apps/cli": "^2",
+    "jsdom": "^26.1.0",
     "svelte": "^5.57.1",
     "svelte-check": "^4.0.0",
     "typescript": "~5.6.2",

@@ -1,0 +1,191 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { mount, tick, unmount } from "svelte";
+import { EditorView } from "@codemirror/view";
+import { undo } from "@codemirror/commands";
+import Page from "./+page.svelte";
+import { packMariBundle, unpackMariBundle } from "$lib/mariBundle";
+import { fingerprint } from "$lib/setAside";
+import { deletePreference } from "$lib/deletePreference.svelte";
+import type { FsEntry } from "$lib/platform";
+
+const files = new Map<string, Uint8Array>();
+const read = vi.fn(async (entry: FsEntry) => files.get(entry.path)!);
+const save = vi.fn(async (file: { handle: string }, data: Uint8Array) => {
+  files.set(file.handle, data);
+});
+const close = vi.fn();
+vi.mock("$lib/platform/os", () => ({ isTauriDesktop: () => true }));
+vi.mock("@tauri-apps/api/window", () => ({
+  getCurrentWindow: () => ({ onCloseRequested: close }),
+}));
+
+vi.mock("$lib/platform", async (original) => ({
+  ...await original<typeof import("$lib/platform")>(),
+  getFileSystemAdapter: async () => ({
+    kind: "tauri",
+    readDir: async () => Array.from(files.keys(), (path) => ({
+      name: path.split("/").pop(), path, kind: "file", handle: path,
+    })),
+    readBinaryFile: read,
+    saveBinary: save,
+    chooseSaveTarget: async () => ({ name: "backup.mari", handle: "/backup.mari" }),
+    deleteEntry: async (entry: FsEntry) => files.delete(entry.path),
+  }),
+}));
+vi.mock("$lib/appNews.svelte", () => ({ appNews: { refresh() {} } }));
+
+const first = "/book/first.mari";
+const second = "/book/second.mari";
+const third = "/book/third.mari";
+const chapter = (text: string, id: string) => packMariBundle({
+  text,
+  highlights: [{ id, from: 0, to: text.length, stateId: "rewrite" }],
+  notes: { [id]: `${id} note` },
+  drafts: { [id]: `${id} draft` },
+  history: {},
+});
+
+let page: ReturnType<typeof mount>;
+function editor() {
+  return EditorView.findFromDOM(document.querySelector(".cm-content")!)!;
+}
+function row(path: string) {
+  return [...document.querySelectorAll<HTMLElement>(".row")]
+    .find((el) => el.querySelector(".name")?.textContent === path.split("/").pop())!;
+}
+async function open(path: string) {
+  const previous = document.querySelector(".cm-content");
+  row(path).click();
+  await vi.waitFor(() => {
+    expect(document.querySelector(".cm-content")).toBeTruthy();
+    expect(document.querySelector(".cm-content")).not.toBe(previous);
+  }, { interval: 5 });
+}
+async function start() {
+  page = mount(Page, { target: document.body });
+  await vi.waitFor(() => expect(document.querySelector(".cm-content")).toBeTruthy(), { interval: 5 });
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  // jsdom has no layout engine. Keep the real Svelte components and editor.
+  vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} unobserve() {} });
+  Object.defineProperty(document, "fonts", { configurable: true, value: { ready: Promise.resolve() } });
+  Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
+  Range.prototype.getBoundingClientRect = () => new DOMRect();
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+  files.clear();
+  files.set(first, chapter("Delete me", "A"));
+  files.set(second, chapter("Same words", "B"));
+  files.set(third, chapter("Same words", "C"));
+  localStorage.clear();
+  localStorage.setItem("mari-last-session", JSON.stringify({ folderPath: "/book", filePath: first }));
+  deletePreference.set(true);
+});
+
+afterEach(async () => {
+  if (page) await unmount(page);
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+it("deletes the active chapter with an edit pending, then opens and saves two other chapters", async () => {
+  await start();
+  editor().dispatch({ changes: { from: 0, insert: "pending" } });
+  row(first).dispatchEvent(new MouseEvent("contextmenu", { bubbles: true }));
+  await tick();
+  document.querySelector<HTMLButtonElement>(".item.danger")!.click();
+  await vi.waitFor(() => expect(document.querySelector(".cm-content")).toBeNull());
+  expect(files.has(first)).toBe(false);
+  await open(second);
+  expect(editor().state.doc.toString()).toBe("Same words");
+  await open(third);
+  expect(undo(editor())).toBe(false);
+  window.dispatchEvent(new KeyboardEvent("keydown", { ctrlKey: true, code: "KeyS" }));
+  await vi.waitFor(() => expect(save).toHaveBeenCalled());
+  expect(unpackMariBundle(files.get(third)!)).toMatchObject({
+    text: "Same words", highlights: [{ id: "C" }], drafts: { C: "C draft" }, notes: { C: "C note" },
+  });
+  expect(JSON.parse(localStorage.getItem("mari-unsaved-chapters")!)).toEqual({});
+});
+
+it("keeps the last keystroke and in-passage rewrite when switching immediately", async () => {
+  await start();
+  editor().contentDOM.dispatchEvent(new KeyboardEvent("keydown", { altKey: true, key: "Enter", bubbles: true }));
+  await tick();
+  const box = document.querySelector<HTMLTextAreaElement>(".cm-draft-slot textarea")!;
+  expect(box.value).toBe("A draft");
+  box.value = "Unfinished rewrite";
+  box.dispatchEvent(new Event("input", { bubbles: true }));
+  await open(second);
+  editor().dispatch({ changes: { from: 0, insert: "Last edit. " } });
+  await open(first);
+  const stored = JSON.parse(localStorage.getItem("mari-unsaved-chapters")!);
+  const held = (path: string) => unpackMariBundle(Uint8Array.from(atob(stored[path].bytes), c => c.charCodeAt(0)));
+  expect(held(first).drafts).toEqual({ A: "Unfinished rewrite" });
+  expect(held(second).text).toBe("Last edit. Same words");
+  await open(second);
+  expect(editor().state.doc.toString()).toBe("Last edit. Same words");
+});
+
+it("keeps an empty copy for recovery without letting it blank this or the next chapter", async () => {
+  const broken = packMariBundle({
+    text: "", highlights: [{ from: 0, to: 1629, stateId: "rewrite", id: "old" }],
+    worked: [{ from: 0, to: 1629, id: "old" }], drafts: { old: "Keep this" }, notes: {}, history: {},
+  });
+  const copy = { base: fingerprint(files.get(first)!), bytes: btoa(String.fromCharCode(...broken)) };
+  localStorage.setItem("mari-unsaved-chapters", JSON.stringify({ [first]: copy }));
+  await start();
+  expect(editor().state.doc.toString()).toBe("Delete me");
+  expect(document.querySelector(".status-bar button")).toBeTruthy();
+  await open(second);
+  expect(editor().state.doc.toString()).toBe("Same words");
+  const stored = JSON.parse(localStorage.getItem("mari-unsaved-chapters")!);
+  expect(stored[first]).toBeUndefined();
+  expect(Object.values(stored)).toContainEqual(copy);
+  await open(first);
+  document.querySelector<HTMLButtonElement>(".status-bar button")!.click();
+  await vi.waitFor(() => expect(files.get("/backup.mari")).toEqual(broken));
+  expect(unpackMariBundle(files.get(first)!).text).toBe("Delete me");
+});
+
+it("ignores a slow read that finishes after another chapter was chosen", async () => {
+  await start();
+  let complete!: (data: Uint8Array) => void;
+  read.mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
+  row(second).click();
+  await tick();
+  await open(third);
+  complete(chapter("Late words", "late"));
+  await tick();
+  expect(editor().state.doc.toString()).toBe("Same words");
+  expect(JSON.parse(localStorage.getItem("mari-last-session")!).filePath).toBe(third);
+});
+
+it("keeps edits made during a save when switching and restarting", async () => {
+  await start();
+  let finish!: () => void;
+  save.mockImplementationOnce((file, data) => new Promise(resolve => {
+    finish = () => {
+      files.set(file.handle, data);
+      resolve();
+    };
+  }));
+  editor().dispatch({ changes: { from: 0, insert: "Saved. " } });
+  window.dispatchEvent(new KeyboardEvent("keydown", { ctrlKey: true, code: "KeyS" }));
+  await vi.waitFor(() => expect(save).toHaveBeenCalled());
+  editor().dispatch({ changes: { from: 0, insert: "Unsaved. " } });
+  const switching = open(second);
+  finish();
+  await switching;
+  expect(unpackMariBundle(files.get(first)!).text).toBe("Saved. Delete me");
+  expect(editor().state.doc.toString()).toBe("Same words");
+  editor().dispatch({ changes: { from: 0, insert: "Before closing. " } });
+  await close.mock.calls[0][0]({ preventDefault: vi.fn() });
+  await unmount(page);
+  await start();
+  expect(editor().state.doc.toString()).toBe("Before closing. Same words");
+  await open(first);
+  expect(editor().state.doc.toString()).toBe("Unsaved. Saved. Delete me");
+});
