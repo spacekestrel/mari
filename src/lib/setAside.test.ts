@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { fingerprint, resolveSetAside, type SetAsideWork } from "./setAside";
+import { fileBeatsEmptyCopy, fingerprint, resolveSetAside, type SetAsideWork } from "./setAside";
 
 const bytes = (...values: number[]) => new Uint8Array(values);
 
@@ -28,6 +28,20 @@ describe("fingerprint", () => {
   it("stays inside 32 bits however long the file is", () => {
     const long = new Uint8Array(100_000).map((_, i) => i % 251);
     expect(fingerprint(long)).toMatch(/^[0-9a-z]+-[0-9a-z]+$/);
+  });
+});
+
+describe("fileBeatsEmptyCopy", () => {
+  it("opens the file when the unsaved copy has no words and the file does", () => {
+    expect(fileBeatsEmptyCopy("", "The chapter is still here.")).toBe(true);
+  });
+
+  it("keeps an unsaved copy that still has words", () => {
+    expect(fileBeatsEmptyCopy("A rewrite.", "The chapter is still here.")).toBe(false);
+  });
+
+  it("keeps an empty copy of a file that is itself empty", () => {
+    expect(fileBeatsEmptyCopy("", "")).toBe(false);
   });
 });
 

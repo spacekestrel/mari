@@ -28,6 +28,7 @@
   import Icon from "./Icon.svelte";
   import ChapterHeader from "./ChapterHeader.svelte";
   import { emptySynopsis, type MariCut, type MariPlanBeat, type MariSynopsis } from "$lib/mariBundle";
+  import { rangesThatFit } from "$lib/highlightStore";
   import { describeCut, findPutBackPosition } from "$lib/cuts";
   import {
     toggleInline,
@@ -430,7 +431,8 @@
   // Same one-time read as initialChunkHistory and initialChunkNotes below: the
   // field is seeded once when this instance is built, and every change after
   // that arrives as an effect.
-  const highlightField = createHighlightField(untrack(() => initialHighlights));
+  const chapterLength = untrack(() => value).length;
+  const highlightField = createHighlightField(rangesThatFit(chapterLength, untrack(() => initialHighlights)));
 
   function extractHighlights(): HighlightRange[] {
     if (!view) return [];
@@ -461,7 +463,7 @@
     return extractHighlights();
   }
 
-  const workedField = createWorkedField(untrack(() => initialWorked));
+  const workedField = createWorkedField(rangesThatFit(chapterLength, untrack(() => initialWorked)));
 
   function extractWorked(): StoredWorked[] {
     if (!view) return [];
@@ -1909,9 +1911,11 @@
         syncTimeout = undefined;
       }
       isLargeDoc = value.length > LARGE_DOC_THRESHOLD;
-      const restored = pendingHighlights ?? [];
+      // A mark past the end of the words throws, and that throw stops every
+      // chapter opened afterwards from showing up.
+      const restored = rangesThatFit(value.length, pendingHighlights ?? []);
       pendingHighlights = null;
-      const restoredWorked = pendingWorked ?? [];
+      const restoredWorked = rangesThatFit(value.length, pendingWorked ?? []);
       pendingWorked = null;
       chunkHistoryMap = pendingChunkHistory ?? {};
       pendingChunkHistory = null;
@@ -1924,7 +1928,7 @@
       // anything referencing the old ones so nothing stale lingers.
       draftPanel = null;
       cancelPlacementMode();
-      view.dispatch({
+      const words = {
         changes: { from: 0, to: view.state.doc.length, insert: value },
         // Clamped: the file may have been edited elsewhere since, and a cursor
         // past the end would throw.
@@ -1933,26 +1937,38 @@
         // Recorded, it made undo restore the previous chapter's text into this
         // one's file.
         annotations: notUndoable,
-        effects: [
-          // And nothing recorded before this belongs to this document either,
-          // so the history starts empty rather than reaching back into the
-          // chapter that was open a moment ago.
-          historyCompartment.reconfigure(history()),
-          // Highlight ranges are plain offsets with no notion of "which file" they
-          // belong to. Without this they'd silently reapply to whatever text now
-          // occupies those same offsets in the newly-loaded document. Restoring
-          // (if the caller set pendingHighlights) happens in this same transaction
-          // so the document and its highlights are never out of sync for a tick.
-          clearHighlights.of(null),
-          // Brackets are plain offsets too, with the same problem: left in
-          // place they would stand in the margin of the next chapter, against
-          // whatever prose happened to land on those offsets.
-          clearWorked.of(null),
-          languageCompartment.reconfigure(languageExtensions(value.length)),
-          ...restored.map((h) => setHighlight.of({ from: h.from, to: h.to, stateId: h.stateId, id: h.id })),
-          ...restoredWorked.map((w) => setWorked.of(w)),
-        ],
-      });
+      };
+      const cleared = [
+        // And nothing recorded before this belongs to this document either,
+        // so the history starts empty rather than reaching back into the
+        // chapter that was open a moment ago.
+        historyCompartment.reconfigure(history()),
+        // Highlight ranges are plain offsets with no notion of "which file" they
+        // belong to. Without this they'd silently reapply to whatever text now
+        // occupies those same offsets in the newly-loaded document. Restoring
+        // (if the caller set pendingHighlights) happens in this same transaction
+        // so the document and its highlights are never out of sync for a tick.
+        clearHighlights.of(null),
+        // Brackets are plain offsets too, with the same problem: left in
+        // place they would stand in the margin of the next chapter, against
+        // whatever prose happened to land on those offsets.
+        clearWorked.of(null),
+        languageCompartment.reconfigure(languageExtensions(value.length)),
+      ];
+      try {
+        view.dispatch({
+          ...words,
+          effects: [
+            ...cleared,
+            ...restored.map((h) => setHighlight.of({ from: h.from, to: h.to, stateId: h.stateId, id: h.id })),
+            ...restoredWorked.map((w) => setWorked.of(w)),
+          ],
+        });
+      } catch (error) {
+        // The words still have to land. A bad mark must not leave the page blank.
+        console.error("Couldn't restore marks for this chapter", error);
+        view.dispatch({ ...words, effects: cleared });
+      }
       // Clearing the pending sync above isn't enough: the dispatch just made
       // is itself a document change, so the update listener ran during it and
       // armed a fresh one. Left alone it fires ~200ms later and reports this
