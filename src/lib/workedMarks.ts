@@ -11,6 +11,7 @@ import {
 } from "@codemirror/state";
 import { invertedEffects } from "@codemirror/commands";
 import { readHighlights } from "./highlightField";
+import { draftSlotAt } from "./draftSlot";
 import { HIGHLIGHT_STATES, migrateStateId } from "./highlightStates";
 import type { StoredHighlight } from "./highlightStore";
 import type { ChunkVersion } from "./chunkHistory";
@@ -225,8 +226,23 @@ export function bracketLines(
   visibleFrom: number,
   visibleTo: number,
   activeId: string | null = null,
+  /**
+   * A stretch of the chapter folded into one line, which is what the drafting
+   * panel does to the passage it stands in. Every line inside it is drawn
+   * against the one line that is left, so a bracket spanning the whole passage
+   * still gets both of its arms instead of only the top one.
+   */
+  collapsed: { from: number; to: number } | null = null,
 ): BracketLine[] {
   const lines = new Map<number, Omit<BracketLine, "from">>();
+
+  const fold =
+    collapsed && collapsed.to > collapsed.from && collapsed.from <= doc.length
+      ? {
+          first: doc.lineAt(collapsed.from).number,
+          last: doc.lineAt(Math.max(collapsed.from, Math.min(collapsed.to, doc.length) - 1)).number,
+        }
+      : null;
 
   for (const passage of worked) {
     if (passage.to <= passage.from) continue;
@@ -239,7 +255,9 @@ export function bracketLines(
     const active = !!activeId && passage.id === activeId;
 
     for (let n = firstLine; n <= lastLine; n += 1) {
-      const line = doc.line(n);
+      // A folded line is drawn against the one line the fold leaves behind.
+      const drawnOn = fold && n >= fold.first && n <= fold.last ? fold.first : n;
+      const line = doc.line(drawnOn);
       if (line.to < visibleFrom || line.from > visibleTo) continue;
       const already = lines.get(line.from);
       lines.set(line.from, {
@@ -388,9 +406,10 @@ export function workedBrackets(
     if (sources.length === 0) return Decoration.none;
 
     const activeId = view.state.field(activeWorkedField, false) ?? null;
+    const collapsed = draftSlotAt(view.state);
     const marks: Range<Decoration>[] = [];
     for (const { from, to } of view.visibleRanges) {
-      for (const line of bracketLines(view.state.doc, sources, from, to, activeId)) {
+      for (const line of bracketLines(view.state.doc, sources, from, to, activeId, collapsed)) {
         const classes = ["cm-worked"];
         if (line.first) classes.push("cm-worked-first");
         if (line.last) classes.push("cm-worked-last");
@@ -423,6 +442,8 @@ export function workedBrackets(
         }) {
           const movedOrChanged =
             update.state.field(field) !== update.startState.field(field) ||
+            draftSlotAt(update.state)?.from !== draftSlotAt(update.startState)?.from ||
+            draftSlotAt(update.state)?.to !== draftSlotAt(update.startState)?.to ||
             update.state.field(highlights) !== update.startState.field(highlights) ||
             update.state.field(activeWorkedField, false) !==
               update.startState.field(activeWorkedField, false);

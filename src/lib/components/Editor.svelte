@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, onDestroy, untrack } from "svelte";
+  import { mount, onMount, onDestroy, unmount, untrack } from "svelte";
   import {
     EditorView,
     keymap,
@@ -65,6 +65,7 @@
     type StoredWorked,
   } from "$lib/workedMarks";
   import { setSpotlight, spotlightPassage } from "$lib/spotlight";
+  import { draftSlot, setDraftSlot } from "$lib/draftSlot";
   import { viewportIndicator, withAlpha, wrapLineIntoRows } from "$lib/minimapLayout";
   import { HIGHLIGHT_STATES } from "$lib/highlightStates";
   import type { ChunkVersion } from "$lib/chunkHistory";
@@ -113,6 +114,9 @@
     onWorkedChange?: (worked: StoredWorked[]) => void;
     // Fired when a note is written or cleared (null = cleared).
     onChunkNoteChange?: (chunkId: string, note: string | null) => void;
+    /** Rewrites part-written and not yet put in, by passage id. */
+    initialChunkDrafts?: Record<string, string>;
+    onChunkDraftChange?: (chunkId: string, text: string | null) => void;
     // Focus mode wants nothing but the prose: no minimap, no highlight
     // colours, no chunk action icons. The minimap is removed outright rather
     // than hidden, which also stops it redrawing while you write.
@@ -169,6 +173,8 @@
     onChunkHistoryChange,
     initialChunkNotes = {},
     onChunkNoteChange,
+    initialChunkDrafts = {},
+    onChunkDraftChange,
     initialWorked = [],
     onWorkedChange,
     focusMode = false,
@@ -215,6 +221,42 @@
     }
     const gutter = labelWidth ? labelWidth + PROSE_GUTTER_MIN * 2 : PROSE_GUTTER_MIN;
     container.style.setProperty("--prose-gutter", `${gutter}px`);
+    syncProseBleed();
+  }
+
+  /**
+   * How much empty room lies to the right of the text column, for anything
+   * that wants to be wider than the prose.
+   *
+   * The drafting panel uses it when comparing two wordings: half a sixty-
+   * character column each leaves both too narrow to read. Measured rather than
+   * guessed, and stopped short of the minimap, so a narrow window simply gets
+   * no extra width instead of pushing the panel under something.
+   */
+  let bleedFrame = 0;
+
+  /**
+   * Measured now and again on the next frame. The now is for every later call,
+   * when the column is already settled; the frame after is for the one at
+   * startup, where the column has not been laid out yet and reads as the full
+   * width of the window, leaving no room beside it and nothing to ask again.
+   */
+  function syncProseBleed() {
+    measureProseBleed();
+    if (bleedFrame) return;
+    bleedFrame = requestAnimationFrame(() => {
+      bleedFrame = 0;
+      measureProseBleed();
+    });
+  }
+
+  function measureProseBleed() {
+    if (!container || !view) return;
+    const scroller = view.scrollDOM.getBoundingClientRect();
+    const content = view.contentDOM.getBoundingClientRect();
+    const limit = minimapCanvas ? minimapCanvas.getBoundingClientRect().left : scroller.right;
+    const room = Math.max(0, Math.floor(limit - content.right - PROSE_GUTTER_MIN));
+    container.style.setProperty("--prose-bleed", `${room}px`);
   }
 
   let container: HTMLDivElement;
@@ -508,6 +550,12 @@
     pendingChunkNotes = notes;
   }
 
+  // ...and for rewrites it had part-written.
+  let pendingChunkDrafts: Record<string, string> | null = null;
+  export function setPendingChunkDrafts(drafts: Record<string, string>) {
+    pendingChunkDrafts = drafts;
+  }
+
   /**
    * Puts the writer back on the line they were on. Asking the editor to scroll
    * to a position rather than setting a pixel offset ourselves: it knows how
@@ -626,6 +674,24 @@
   // Short "what needs doing here" notes, keyed by chunk id so they survive
   // edits to the surrounding text.
   let chunkNotes = $state<Record<string, string>>(untrack(() => initialChunkNotes));
+
+  /**
+   * Rewrites still being written, by passage id.
+   *
+   * Held here as well as in the chapter's file so the panel can be handed its
+   * draft back the moment it reopens, without waiting on a save.
+   */
+  let chunkDrafts = $state<Record<string, string>>(untrack(() => initialChunkDrafts));
+
+  /** Keeps a passage's part-written rewrite, or forgets it once there isn't one. */
+  function keepChunkDraft(chunkId: string, text: string | null) {
+    if ((chunkDrafts[chunkId] ?? null) === text) return;
+    const next = { ...chunkDrafts };
+    if (text) next[chunkId] = text;
+    else delete next[chunkId];
+    chunkDrafts = next;
+    onChunkDraftChange?.(chunkId, text);
+  }
   let notePopover = $state<{ chunk: ActiveChunk; draft: string; left: number; top: number } | null>(null);
   let notePopoverEl = $state<HTMLDivElement | undefined>();
 
@@ -960,6 +1026,10 @@
       stateId: chunk.stateId,
     });
     scheduleHighlightsSync();
+    // The draft is in the chapter now, so there is nothing part-written left
+    // to come back to. Left behind, reopening the passage would offer the
+    // wording it already has as though it were still unfinished.
+    keepChunkDraft(chunk.id, null);
     drawMinimap();
     draftPanel = null;
   }
@@ -1658,6 +1728,8 @@
           // Holds the chapter back around the passage the drafting panel has
           // open; does nothing at all until one is.
           spotlightPassage(),
+          // Lets the drafting panel stand in the passage's own place.
+          draftSlot(),
           // Both of these teach the history how to put marks and brackets back
           // when an edit that destroyed them is undone.
           highlightsFollowUndo(highlightField),
@@ -1921,6 +1993,8 @@
       pendingChunkHistory = null;
       chunkNotes = pendingChunkNotes ?? {};
       pendingChunkNotes = null;
+      chunkDrafts = pendingChunkDrafts ?? {};
+      pendingChunkDrafts = null;
       const place = pendingPosition;
       pendingPosition = null;
       notePopover = null;
@@ -2002,6 +2076,61 @@
   // back blank until something redraws it.
   $effect(() => {
     if (!focusMode && !plain) drawMinimap();
+  });
+
+  /**
+   * Builds the drafting panel and stands it in the passage's place.
+   *
+   * Mounted by hand rather than written into this component's markup, because
+   * the editor has to lay it out: it is handed over as a piece of DOM for
+   * CodeMirror to put where the words were, so the prose above and below
+   * closes around it.
+   *
+   * Everything the panel needs is read once, untracked. The panel is built
+   * fresh for each passage and closes before any of it can change, and a
+   * rebuild mid-draft would throw away whatever had been typed.
+   */
+  $effect(() => {
+    const panel = draftPanel;
+    if (!view || !panel) {
+      view?.dispatch({ effects: setDraftSlot.of(null) });
+      return;
+    }
+
+    const host = document.createElement("div");
+    host.className = "cm-draft-slot";
+    // Not part of the prose: the editor must not try to edit inside it.
+    host.contentEditable = "false";
+
+    const app = mount(DraftPanel, {
+      target: host,
+      props: untrack(() => ({
+        originalText: panel.originalText,
+        stateId: panel.chunk.stateId,
+        history: chunkHistoryMap[panel.chunk.id] ?? [],
+        startMode: (panel.chunk.action === "terminal" ? "history" : "write") as "history" | "write",
+        onReplace: handleDraftReplace,
+        onClose: () => (draftPanel = null),
+        // The box opens on whatever was left in it last time, and every
+        // change goes straight back, so closing the panel or the chapter is
+        // never what loses a rewrite.
+        savedDraft: chunkDrafts[panel.chunk.id] ?? null,
+        onDraftChange: (text: string | null) => keepChunkDraft(panel.chunk.id, text),
+        // The panel is part of the chapter's layout, so the editor has to
+        // re-measure when it grows or the prose below it sits in the wrong place.
+        onResize: () => view?.requestMeasure(),
+      })),
+    });
+
+    view.dispatch({
+      effects: setDraftSlot.of({ from: panel.chunk.from, to: panel.chunk.to, dom: host }),
+    });
+    syncProseBleed();
+
+    return () => {
+      view?.dispatch({ effects: setDraftSlot.of(null) });
+      unmount(app);
+    };
   });
 
   /**
@@ -2218,17 +2347,6 @@
     class="placement-indicator"
     style="left: {placementIndicatorPos.left}px; top: {placementIndicatorPos.top}px; width: {placementIndicatorPos.width}px;"
   ></div>
-{/if}
-
-{#if draftPanel}
-  <DraftPanel
-    originalText={draftPanel.originalText}
-    stateId={draftPanel.chunk.stateId}
-    history={chunkHistoryMap[draftPanel.chunk.id] ?? []}
-    startMode={draftPanel.chunk.action === "terminal" ? "history" : "write"}
-    onReplace={handleDraftReplace}
-    onClose={() => (draftPanel = null)}
-  />
 {/if}
 
 <style>

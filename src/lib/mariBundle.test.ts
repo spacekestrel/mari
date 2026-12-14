@@ -27,6 +27,7 @@ function fullBundle(cuts: MariCut[] = [cut()]) {
     synopsis: { text: "What happens.", plan: [{ text: "First beat" }, { text: "Second beat", done: true }] },
     cuts,
     worked: [{ id: "mark-1", from: 0, to: 14 }],
+    drafts: { "mark-1": "a rewrite still being written" },
   } as Parameters<typeof packMariBundle>[0];
 }
 
@@ -196,5 +197,48 @@ describe("blank chapters don't share state", () => {
   it("gives each new chapter its own plan array", () => {
     emptySynopsis().plan.push({ text: "only mine" });
     expect(emptySynopsis().plan).toEqual([]);
+  });
+});
+
+/**
+ * A rewrite in the box has been typed and not yet put in, so it exists in one
+ * place only, the same as a cut. Leaving the chapter must not be what ends it.
+ */
+describe("part-written rewrites survive a save", () => {
+  it("keeps the words of a draft against its passage", () => {
+    expect(roundTrip(fullBundle()).drafts).toEqual({ "mark-1": "a rewrite still being written" });
+  });
+
+  it("keeps a draft for every passage that has one", () => {
+    const many = { ...fullBundle(), drafts: { a: "one", b: "two", c: "three" } };
+    expect(roundTrip(many).drafts).toEqual({ a: "one", b: "two", c: "three" });
+  });
+
+  it("keeps the words exactly, blank lines and all", () => {
+    const awkward = "First line.\n\n  indented, \"quoted\", em—dash\n\nLast.\n";
+    const back = roundTrip({ ...fullBundle(), drafts: { "mark-1": awkward } });
+    expect(back.drafts["mark-1"]).toBe(awkward);
+  });
+
+  it("reads a file saved before drafts were kept without inventing any", () => {
+    const stripped = unzipSync(packMariBundle(fullBundle()));
+    delete stripped["drafts.json"];
+    const back = unpackMariBundle(zipSync(stripped));
+    expect(back.drafts).toEqual({});
+    expect(back.cuts).toEqual([cut()]);
+  });
+
+  it("drops entries that aren't text rather than handing them to the box", () => {
+    const damaged = unzipSync(packMariBundle(fullBundle()));
+    damaged["drafts.json"] = strToU8('{"ok":"words","num":7,"nothing":null,"blank":"","deep":{"x":1}}');
+    expect(unpackMariBundle(zipSync(damaged)).drafts).toEqual({ ok: "words" });
+  });
+
+  it("survives a drafts part that isn't an object", () => {
+    const damaged = unzipSync(packMariBundle(fullBundle()));
+    damaged["drafts.json"] = strToU8('["not","an","object"]');
+    const back = unpackMariBundle(zipSync(damaged));
+    expect(back.drafts).toEqual({});
+    expect(back.text).toContain("Chapter prose");
   });
 });

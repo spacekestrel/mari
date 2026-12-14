@@ -3,7 +3,6 @@
   import { diffWordsWithSpace } from "diff";
   import Icon from "./Icon.svelte";
   import type { ChunkVersion } from "$lib/chunkHistory";
-  import { draftPanelWidth } from "$lib/draftPanelWidth.svelte";
   import { countWords } from "$lib/wordcount";
   import { HIGHLIGHT_STATES, migrateStateId } from "$lib/highlightStates";
   import { i18n, highlightLabel } from "$lib/i18n.svelte";
@@ -39,20 +38,67 @@
     onReplace: (newText: string, keepState: string | null | "keep") => void;
     onClose: () => void;
     /**
+     * Called when the panel changes height. The editor lays the panel out as
+     * part of the chapter, so when it grows the editor has to be told, or the
+     * prose below goes on sitting where the shorter panel used to end.
+     */
+    onResize?: () => void;
+    /**
      * What the passage is marked as. The panel wears its colour down its edge,
      * so there is no doubt which passage is open while the prose behind it is
      * scrolled away. Empty for a passage opened by its bracket, which has no
      * mark left to show.
      */
     stateId?: string;
+    /**
+     * A rewrite left part-written last time this passage was open, if there
+     * was one. The box opens on this instead of the passage's own words, so
+     * coming back to a chapter puts you where you stopped.
+     */
+    savedDraft?: string | null;
+    /**
+     * Called as the draft changes, with null once it matches the passage
+     * again. The caller keeps it with the chapter, so leaving the file and
+     * coming back doesn't lose it.
+     */
+    onDraftChange?: (text: string | null) => void;
   }
 
-  let { originalText, history, startMode, onReplace, onClose, stateId = "" }: Props = $props();
+  let {
+    originalText,
+    history,
+    startMode,
+    onReplace,
+    onClose,
+    onResize,
+    stateId = "",
+    savedDraft = null,
+    onDraftChange,
+  }: Props = $props();
 
   /** The colour of the mark the open passage carries, if it still carries one. */
   const edgeColor = $derived(
     HIGHLIGHT_STATES.find((state) => state.id === migrateStateId(stateId))?.solid,
   );
+
+  /** The mark's name, for the rail. Absent on a passage opened by its bracket. */
+  const markLabel = $derived(
+    edgeColor
+      ? (() => {
+          const state = HIGHLIGHT_STATES.find((s) => s.id === migrateStateId(stateId));
+          return state ? highlightLabel(state.id, state.label) : null;
+        })()
+      : null,
+  );
+
+  /**
+   * Whether the words being replaced are unfolded above the draft.
+   *
+   * Closed to begin with. In place means the old wording is no longer on the
+   * page, and most of the time that is the point — but checking what you are
+   * replacing should never cost more than one click.
+   */
+  let showWas = $state(false);
 
   type Mode = "write" | "compare" | "history";
   // Deliberate one-time snapshots. This component is fully remounted for
@@ -60,6 +106,12 @@
   // so props changing later shouldn't retroactively reset in-progress state.
   let mode = $state<Mode>(untrack(() => startMode));
   let viewingVersion = $state<ChunkVersion | null>(null);
+
+  /**
+   * Whether two wordings are on screen side by side, which is the only time
+   * the panel wants more room than the prose column gives it.
+   */
+  const sideBySide = $derived(mode === "compare" || (mode === "history" && viewingVersion !== null));
 
   /**
    * The draft and its undo trail, held as one thing: the trail is the draft's
@@ -70,12 +122,18 @@
    * the passage back would carry on from.
    */
   let edits = $state<DraftHistory>(
-    untrack(() => createDraftHistory({ text: originalText, from: originalText.length, to: originalText.length })),
+    untrack(() => {
+      const start = savedDraft ?? originalText;
+      return createDraftHistory({ text: start, from: start.length, to: start.length });
+    }),
   );
   const draftText = $derived(edits.present.text);
 
   /** The box itself, so undo can put the caret back where the words changed. */
   let draftBox = $state<HTMLTextAreaElement | null>(null);
+
+  /** The panel itself, which takes the focus when there is no box to type in. */
+  let slotEl = $state<HTMLDivElement | null>(null);
 
   /**
    * Puts the caret in the box whenever the draft comes on screen: opening the
@@ -91,12 +149,65 @@
    * this must not run again on every keystroke and fight for it.
    */
   $effect(() => {
-    if (mode !== "write") return;
+    if (mode !== "write") {
+      // Comparing and the version list have no box to type in, so the panel
+      // itself takes the focus. Without it nothing inside the panel is
+      // focused, and the panel never hears Esc.
+      const panel = slotEl;
+      if (panel && !panel.contains(document.activeElement)) panel.focus();
+      return;
+    }
     const box = draftBox;
     if (!box || box === document.activeElement) return;
     const { from, to } = untrack(() => edits.present);
     box.focus();
     box.setSelectionRange(from, to);
+  });
+
+  /**
+   * Hands the draft back to the caller to keep with the chapter.
+   *
+   * Debounced, because this runs on every keystroke and the caller marks the
+   * chapter unsaved on each one. Null once the draft matches the passage
+   * again: there is nothing to come back to, and keeping an identical copy
+   * would show the chapter as having work in it when it has none.
+   */
+  let reportTimeout: ReturnType<typeof setTimeout> | undefined;
+  $effect(() => {
+    const text = draftText;
+    if (!onDraftChange) return;
+    clearTimeout(reportTimeout);
+    reportTimeout = setTimeout(() => {
+      onDraftChange(text === originalText ? null : text);
+    }, 400);
+    return () => clearTimeout(reportTimeout);
+  });
+
+  /**
+   * The box is as tall as the words in it.
+   *
+   * It stands where a paragraph stood, so it should read like one: a passage
+   * of seventy words wants seventy words of room, not a short box with the
+   * rest of them scrolled out of sight. Height is cleared before it is
+   * measured, because a box already stretched to fit reports its current
+   * height rather than what its contents need.
+   */
+  function fitHeight() {
+    const box = draftBox;
+    if (box) {
+      box.style.height = "auto";
+      box.style.height = `${box.scrollHeight}px`;
+    }
+    onResize?.();
+  }
+
+  // Anything that changes how much room the panel wants: the draft itself,
+  // the mode, and unfolding the old wording above it.
+  $effect(() => {
+    draftText;
+    mode;
+    showWas;
+    tick().then(fitHeight);
   });
 
   function handleDraftInput(event: Event) {
@@ -343,28 +454,6 @@
     }
   }
 
-  // Drag-to-resize, same as the sidebar: listeners on window rather than the
-  // handle, so the drag survives the pointer outrunning a 7px strip.
-  let resizing = $state(false);
-
-  function startResize(event: MouseEvent) {
-    event.preventDefault();
-    resizing = true;
-    const startX = event.clientX;
-    const startWidth = draftPanelWidth.current;
-
-    // Dragging left widens it: the panel is pinned to the right-hand edge.
-    const onMove = (e: MouseEvent) => draftPanelWidth.set(startWidth - (e.clientX - startX));
-    const onUp = () => {
-      resizing = false;
-      draftPanelWidth.persist();
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
-    };
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
-  }
-
   function handleSaveDraft() {
     mode = "compare";
   }
@@ -466,172 +555,191 @@
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
+<!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
-  class="panel"
-  style="width: {draftPanelWidth.current}px; {edgeColor ? `--panel-edge: ${edgeColor}` : ''}"
+  class="slot"
+  class:wide={sideBySide}
+  bind:this={slotEl}
+  tabindex="-1"
+  style={edgeColor ? `--mark: ${edgeColor}` : ""}
   onkeydown={handlePanelKeydown}
 >
-  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-  <div
-    class="resize-handle"
-    class:active={resizing}
-    onmousedown={startResize}
-    ondblclick={() => draftPanelWidth.reset()}
-    role="separator"
-    aria-orientation="vertical"
-    aria-label={i18n.t.draft.resize}
-    title={i18n.t.draft.dragToResize}
-  ></div>
-  <div class="panel-header">
-    <span class="title">
-      {#if mode === "write"}
-        {i18n.t.draft.write}
-      {:else if mode === "compare"}
-        {i18n.t.draft.compare}
-      {:else}
-        {i18n.t.draft.history}
-      {/if}
-    </span>
-    <button class="icon-btn" onclick={onClose} aria-label={i18n.t.draft.close} title={i18n.t.draft.close}>
-      <Icon name="x" size={16} />
+  <div class="rail">
+    {#if markLabel}
+      <span class="mark-chip"><span class="mark-dot"></span>{markLabel}</span>
+    {/if}
+    {#if mode === "write"}
+      <button
+        class="ghost"
+        aria-expanded={showWas}
+        onclick={() => (showWas = !showWas)}
+        title={i18n.t.draft.original}
+      >
+        {i18n.t.draft.original} · {i18n.t.draft.wordCount(originalWords)}
+      </button>
+    {:else}
+      <span>{mode === "compare" ? i18n.t.draft.compare : i18n.t.draft.history}</span>
+    {/if}
+    <span class="spacer"></span>
+    <button class="ghost" onclick={onClose} aria-label={i18n.t.draft.close} title={i18n.t.draft.close}>
+      Esc
     </button>
   </div>
 
-  <div class="panel-body">
-    {#if mode === "write"}
-      <!-- Not `bind:value`: every change has to go through the undo trail, so
-           the box reads from it rather than writing straight past it. -->
-      <textarea
-        class="draft-area"
-        bind:this={draftBox}
-        value={draftText}
-        oninput={handleDraftInput}
-        onmouseup={showFormatBarSoon}
-        onkeyup={showFormatBarSoon}
-        placeholder={i18n.t.draft.placeholder}
-      ></textarea>
-      <div class="actions">
-        <button class="btn primary" onclick={handleSaveDraft}>{i18n.t.draft.compare}</button>
+  {#if mode === "write"}
+    <!-- The words being replaced, folded away until asked for: in place means
+         they are no longer on the page, and sometimes you need to see them. -->
+    {#if showWas}
+      <div class="was">{originalText}</div>
+    {/if}
+
+    <!-- Not `bind:value`: every change has to go through the undo trail, so
+         the box reads from it rather than writing straight past it. -->
+    <textarea
+      class="draft"
+      bind:this={draftBox}
+      value={draftText}
+      oninput={handleDraftInput}
+      onmouseup={showFormatBarSoon}
+      onkeyup={showFormatBarSoon}
+      placeholder={i18n.t.draft.placeholder}
+    ></textarea>
+
+    <div class="rail foot">
+      <span class="tally">{i18n.t.draft.wordCount(draftWords)} · {draftLengthNote}</span>
+      <span class="acts">
+        {#if history.length > 0}
+          <button class="ghost" onclick={() => (mode = "history")}>
+            <Icon name="history" size={13} />
+            {i18n.t.draft.earlierVersions(history.length)}
+          </button>
+        {/if}
+        <button class="btn go" onclick={handleSaveDraft}>{i18n.t.draft.compare}</button>
+      </span>
+    </div>
+  {:else if mode === "compare" && compareDiff}
+    <div class="bands">
+      <div class="band old">
+        <div class="band-label">
+          <span>{i18n.t.draft.original}</span>
+          <span class="n">{i18n.t.draft.wordCount(originalWords)}</span>
+        </div>
+        <div class="band-text">
+          {#each compareDiff.left as run, i (i)}
+            <span class:removed={run.changed}>{run.text}</span>
+          {/each}
+        </div>
       </div>
-      {#if history.length > 0}
-        <button class="history-link" onclick={() => (mode = "history")}>
-          <Icon name="history" size={14} />
-          {i18n.t.draft.earlierVersions(history.length)}
+
+      <div class="band new">
+        <div class="band-label">
+          <span>{i18n.t.draft.draft}</span>
+          <span class="n">{i18n.t.draft.wordCount(draftWords)} · {draftLengthNote}</span>
+        </div>
+        <div class="band-text">
+          {#each compareDiff.right as run, i (i)}
+            <span class:added={run.changed}>{run.text}</span>
+          {/each}
+        </div>
+      </div>
+    </div>
+
+    <div class="afterwards">
+      <span class="after-label">{i18n.t.draft.afterwards}</span>
+      <button class="chip" class:chosen={keepState === null} onclick={() => (keepState = null)}>
+        {i18n.t.draft.noMark}
+      </button>
+      {#each HIGHLIGHT_STATES.filter((state) => state.id !== "cut") as state (state.id)}
+        <button
+          class="chip"
+          class:chosen={keepState === state.id}
+          onclick={() => (keepState = state.id)}
+          title={i18n.t.draft.leaveMarked(highlightLabel(state.id, state.label))}
+        >
+          <span class="chip-dot" style="background: {state.solid}"></span>
+          {highlightLabel(state.id, state.label)}
         </button>
-      {/if}
-    {:else if mode === "compare" && compareDiff}
-      <div class="compare-columns">
-        <div class="column">
-          <div class="column-label">
-            <span>{i18n.t.draft.original}</span>
-            <span class="column-count">{i18n.t.draft.wordCount(originalWords)}</span>
+      {/each}
+    </div>
+
+    <div class="rail foot">
+      <span class="acts">
+        <button class="btn" onclick={handleKeepTweaking}>{i18n.t.draft.keepTweaking}</button>
+        <button class="btn go" onclick={handleReplace}>{i18n.t.draft.replace}</button>
+      </span>
+    </div>
+  {:else if mode === "history"}
+    {#if viewingVersion && historyDiff}
+      <button class="ghost back" onclick={() => (viewingVersion = null)}>&larr; {i18n.t.draft.backToList}</button>
+
+      <div class="bands">
+        <div class="band old">
+          <div class="band-label">
+            <span>
+              {viewingVersion.kind === "moved" ? i18n.t.draft.beforeMove : i18n.t.draft.selectedVersion}
+            </span>
+            <span class="n">{formatTimestamp(viewingVersion.createdAt)}</span>
           </div>
-          <div class="column-text">
-            {#each compareDiff.left as run, i (i)}
+          <div class="band-text">
+            {#each historyDiff.left as run, i (i)}
               <span class:removed={run.changed}>{run.text}</span>
             {/each}
           </div>
         </div>
-        <div class="column">
-          <div class="column-label">
-            <span>{i18n.t.draft.draft}</span>
-            <span class="column-count">
-              {i18n.t.draft.wordCount(draftWords)}
-              <span class="length-change" class:grew={wordDelta > 0} class:shrank={wordDelta < 0}>
-                {draftLengthNote}
-              </span>
-            </span>
-          </div>
-          <div class="column-text">
-            {#each compareDiff.right as run, i (i)}
+
+        <div class="band new">
+          <div class="band-label"><span>{i18n.t.draft.current}</span></div>
+          <div class="band-text">
+            {#each historyDiff.right as run, i (i)}
               <span class:added={run.changed}>{run.text}</span>
             {/each}
           </div>
         </div>
       </div>
-      <div class="after-replace">
-        <span class="after-label">{i18n.t.draft.afterwards}</span>
-        <div class="state-choices">
-          <button class="state-choice" class:chosen={keepState === null} onclick={() => (keepState = null)}>
-            {i18n.t.draft.noMark}
-          </button>
-          {#each HIGHLIGHT_STATES.filter((state) => state.id !== "cut") as state (state.id)}
-            <button
-              class="state-choice"
-              class:chosen={keepState === state.id}
-              onclick={() => (keepState = state.id)}
-              title={i18n.t.draft.leaveMarked(highlightLabel(state.id, state.label))}
-            >
-              <span class="state-dot" style="background: {state.solid}"></span>
-              {highlightLabel(state.id, state.label)}
-            </button>
-          {/each}
-        </div>
-      </div>
-      <div class="actions">
-        <button class="btn" onclick={handleKeepTweaking}>{i18n.t.draft.keepTweaking}</button>
-        <button class="btn primary" onclick={handleReplace}>{i18n.t.draft.replace}</button>
-      </div>
-    {:else if mode === "history"}
-      {#if viewingVersion && historyDiff}
-        <button class="back-link" onclick={() => (viewingVersion = null)}>&larr; {i18n.t.draft.backToList}</button>
-        <div class="compare-columns">
-          <div class="column">
-            <div class="column-label">
-              {viewingVersion.kind === "moved" ? i18n.t.draft.beforeMove : i18n.t.draft.selectedVersion} · {formatTimestamp(
-                viewingVersion.createdAt,
-              )}
-            </div>
-            <div class="column-text">
-              {#each historyDiff.left as run, i (i)}
-                <span class:removed={run.changed}>{run.text}</span>
-              {/each}
-            </div>
-          </div>
-          <div class="column">
-            <div class="column-label">{i18n.t.draft.current}</div>
-            <div class="column-text">
-              {#each historyDiff.right as run, i (i)}
-                <span class:added={run.changed}>{run.text}</span>
-              {/each}
-            </div>
-          </div>
-        </div>
-        {#if viewingVersion.kind === "draft"}
-          <div class="actions">
-            <button class="btn primary" onclick={() => viewingVersion && handleRestoreVersion(viewingVersion)}>
+
+      <!--
+        Only where drafting is on offer at all. A passage marked Good, OK for
+        now or Cut is a decision, and the panel opens on its history to be read
+        rather than acted on: putting an earlier wording back is a rewrite, and
+        those marks don't get one. Reached from a drafting mark, the button
+        stands, because there the writer asked to change the passage.
+      -->
+      {#if viewingVersion.kind === "draft" && startMode === "write"}
+        <div class="rail foot">
+          <span class="acts">
+            <button class="btn go" onclick={() => viewingVersion && handleRestoreVersion(viewingVersion)}>
               {i18n.t.draft.restoreVersion}
             </button>
-          </div>
-        {/if}
-      {:else}
-        {#if startMode === "write"}
-          <button class="back-link" onclick={() => (mode = "write")}>&larr; {i18n.t.draft.backToDraft}</button>
-        {/if}
-        <ul class="history-list">
-          {#each historyDesc as version (version.id)}
-            {@const state = versionState(version)}
-            <li>
-              <button
-                class="history-item"
-                style={state ? `border-left-color: ${state.solid}` : ""}
-                title={state ? highlightLabel(state.id, state.label) : undefined}
-                onclick={() => (viewingVersion = version)}
-              >
-                <span class="history-item-meta">
-                  <span class="badge" class:moved={version.kind === "moved"}>
-                    {version.kind === "moved" ? i18n.t.draft.movedBadge : i18n.t.draft.draftBadge}
-                  </span>
-                  <span class="history-item-date">{formatTimestamp(version.createdAt)}</span>
-                </span>
-                <span class="history-item-preview">{version.text.slice(0, 80)}</span>
-              </button>
-            </li>
-          {/each}
-        </ul>
+          </span>
+        </div>
       {/if}
+    {:else}
+      {#if startMode === "write"}
+        <button class="ghost back" onclick={() => (mode = "write")}>&larr; {i18n.t.draft.backToDraft}</button>
+      {/if}
+      <ul class="history-list">
+        {#each historyDesc as version (version.id)}
+          {@const state = versionState(version)}
+          <li>
+            <button
+              class="history-item"
+              style={state ? `border-left-color: ${state.solid}` : ""}
+              title={state ? highlightLabel(state.id, state.label) : undefined}
+              onclick={() => (viewingVersion = version)}
+            >
+              <span class="history-item-meta">
+                <span class="badge" class:moved={version.kind === "moved"}>
+                  {version.kind === "moved" ? i18n.t.draft.movedBadge : i18n.t.draft.draftBadge}
+                </span>
+                <span class="history-item-date">{formatTimestamp(version.createdAt)}</span>
+              </span>
+              <span class="history-item-preview">{version.text.slice(0, 80)}</span>
+            </button>
+          </li>
+        {/each}
+      </ul>
     {/if}
-  </div>
+  {/if}
 </div>
 
 {#if mode === "write" && formatBar}
@@ -646,186 +754,240 @@
 {/if}
 
 <style>
-  .panel {
-    /* Width comes from the inline style so it can be dragged; the bounds here
-       mirror the clamp in the store as a second line of defence. */
-    position: absolute;
-    top: 0;
-    right: 0;
-    bottom: 0;
-    min-width: 320px;
-    max-width: 95vw;
-    background: var(--color-surface);
-    /* Plain, like any other edge. The open passage's colour belongs on the
-       writing box, where the eye already is; out here beside the prose it was
-       only another coloured line to read past. It does appear on this edge
-       while the panel is being dragged wider (see the handle below). */
-    border-left: 1px solid var(--color-border);
-    box-shadow: -8px 0 24px rgba(0, 0, 0, 0.08);
-    z-index: 150;
-    display: flex;
-    flex-direction: column;
+  /**
+   * The passage's own place in the column, now holding the draft.
+   *
+   * No card and no shadow: the editor has already laid this out where the
+   * words were, so lifting it off the page would undo the whole point. What
+   * marks it as live is the mark's colour down the spine and a wash so faint
+   * it reads as the paper being warm rather than as a box.
+   */
+  .slot:focus {
+    outline: none;
   }
 
-  /* Quiet by default: clearing the mark is the expected outcome, so this is
-     here to be noticed only by someone who wants something else. */
-  /* No padding of its own: the panel body already provides it, and adding
-     more indented this row past the boxes above it. */
-  .after-replace {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
+  /* The host zeroes line-height so the editor's line adds no leading around
+     the panel; the panel puts a normal one back for its own contents. */
+  .slot {
+    line-height: normal;
   }
 
-  .after-label {
-    font-size: 0.72rem;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
-    color: var(--color-text-muted);
+  .slot {
+    --mark: var(--color-border);
+    position: relative;
+    border-radius: var(--radius);
+    /* No spine of its own: the passage already carries the mark's colour as a
+       bracket out in the margin, and a second coloured line an inch inside it
+       only said the same thing twice. What marks the panel as live is the
+       wash, faint enough to read as warm paper rather than as a box. */
+    /* Over the paper rather than see-through. The passage's own highlight is
+       painted on the line underneath, and that line is only as wide as the
+       text column, so a see-through wash showed it as a darker band down the
+       middle with paler edges once the panel grew wider than the column. */
+    background: color-mix(in srgb, var(--mark) 6%, var(--color-bg));
+    /* Padding either side, pulled back out again by the margin, so the words
+       inside line up with the prose above and below while the wash runs a
+       little wider than the column.
+       
+       No vertical margin: the bracket in the margin is drawn against the whole
+       line this panel sits in, so any space outside the wash showed up as a
+       bracket taller than the panel. The breathing room goes inside instead,
+       where the wash and the bracket both end at the same place. */
+    margin: 0 calc(var(--space-3) * -1);
+    padding: 2px var(--space-3);
+    font-family: var(--font-ui);
   }
 
-  /* A grid rather than a wrapped row, so the chips line up down the columns
-     as well as across the rows however wide the panel is. */
-  .state-choices {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(118px, 1fr));
-    gap: 4px;
+  /**
+   * Room to compare in.
+   *
+   * Half a sixty-character column each leaves both wordings too narrow to read
+   * as prose, so the panel reaches into the empty space either side of the
+   * column while two of them are on screen. The same amount each way, so it
+   * stays centred on the page like the prose it stands in. Only as far as the
+   * editor says is free to the right, which is the narrower side because the
+   * minimap is there, so a narrow window gets no extra width rather than a
+   * panel running under something.
+   */
+  .slot.wide {
+    /* Margin only. Adding the room to the padding as well would push the
+       panel's edges out and leave the two wordings at their old width, sitting
+       in a strip of blank paper; left out, the room falls to the content box
+       and the columns take it. */
+    margin-inline: calc((var(--space-3) + min(14rem, var(--prose-bleed, 0px))) * -1);
   }
 
-  .state-choice {
+  /**
+   * No bracket while comparing. It marks where the passage is, which is worth
+   * having while you write over it, but next to two wordings spread wider than
+   * the chapter it reads as a stray line rather than a marker.
+   *
+   * Written against the line the panel stands in, which is the only place the
+   * relationship exists: the bracket is drawn by the editor in the margin, far
+   * outside anything this component owns.
+   */
+  :global(.cm-worked:has(.slot.wide))::before {
+    display: none;
+  }
+
+  /* Hairline rails top and bottom are the only chrome. */
+  .rail {
     display: flex;
     align-items: center;
-    justify-content: flex-start;
-    gap: 5px;
-    padding: 3px 8px;
-    border: 1px solid transparent;
-    border-radius: 999px;
-    background: none;
+    gap: var(--space-2);
+    flex-wrap: wrap;
+    padding: 7px 0;
+    font-size: 0.7rem;
+    text-transform: uppercase;
+    letter-spacing: 0.07em;
     color: var(--color-text-muted);
-    font-family: var(--font-ui);
-    font-size: 0.75rem;
-    cursor: pointer;
   }
 
-  .state-choice:hover {
-    background: var(--color-hover);
+  .rail.foot {
+    margin-top: 9px;
+    padding-top: 9px;
+    padding-bottom: 10px;
+    border-top: 1px solid var(--color-border);
   }
 
-  .state-choice.chosen {
-    border-color: var(--color-border);
-    background: var(--color-bg);
+  .rail .spacer {
+    margin-left: auto;
+  }
+
+  .mark-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
     color: var(--color-text);
   }
 
-  .state-dot {
-    flex-shrink: 0;
+  .mark-dot {
     width: 7px;
     height: 7px;
     border-radius: 50%;
-  }
-
-  .resize-handle {
-    position: absolute;
-    top: 0;
-    left: -3px;
-    width: 7px;
-    height: 100%;
-    cursor: col-resize;
-    z-index: 5;
-  }
-
-  /* The line under the pointer while the edge is being dragged, in the open
-     passage's colour, the one place the edge says which passage this is. */
-  .resize-handle:hover::after,
-  .resize-handle.active::after {
-    content: "";
-    position: absolute;
-    top: 0;
-    left: 3px;
-    width: 1px;
-    height: 100%;
-    background: var(--panel-edge, var(--color-accent));
-  }
-
-  .panel-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: var(--space-3) var(--space-4);
-    border-bottom: 1px solid var(--color-border);
+    background: var(--mark);
     flex-shrink: 0;
   }
 
-  .title {
-    font-size: 0.9rem;
-    font-weight: 600;
-    color: var(--color-text);
-  }
-
-  .icon-btn {
+  /* Quiet by default, because none of these is the thing you came here to do. */
+  .ghost {
     display: inline-flex;
     align-items: center;
-    justify-content: center;
-    width: 28px;
-    height: 28px;
+    gap: 5px;
+    font: inherit;
+    font-size: 0.7rem;
+    text-transform: uppercase;
+    letter-spacing: 0.07em;
     border: none;
     background: transparent;
     color: var(--color-text-muted);
-    border-radius: 6px;
     cursor: pointer;
+    padding: 2px 5px;
+    border-radius: 5px;
   }
 
-  .icon-btn:hover {
+  .ghost:hover {
+    color: var(--color-text);
     background: var(--color-hover);
+  }
+
+  .ghost[aria-expanded="true"] {
     color: var(--color-text);
   }
 
-  .panel-body {
-    flex: 1;
-    min-height: 0;
-    overflow-y: auto;
-    padding: var(--space-4);
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-3);
+  .ghost.back {
+    margin: var(--space-2) 0 0;
   }
 
-  .draft-area {
-    flex: 1;
-    min-height: 200px;
+  /**
+   * The draft, set as the chapter is set. No border and no background: the
+   * writer is working on prose, not filling in a field, and a box around it
+   * would say otherwise.
+   */
+  .draft {
+    display: block;
+    width: 100%;
+    /* Enough for a line or two when the passage is a fragment; everything
+       taller comes from fitHeight measuring the words. */
+    min-height: 2.6em;
+    overflow: hidden;
     resize: none;
-    border: 1px solid var(--color-border);
-    border-radius: var(--radius);
-    background: var(--color-bg);
+    border: none;
+    background: transparent;
+    padding: 0;
     color: var(--color-text);
     font-family: var(--font-prose);
-    font-size: 0.95rem;
-    line-height: 1.6;
-    padding: var(--space-3);
+    font-weight: var(--font-prose-weight);
+    /* The chapter's own size, not the page's: the editor sets its text a
+       little larger than the rest of the app, and this stands in its place. */
+    font-size: 1em;
+    line-height: 1.75;
   }
 
-  /* The open passage's colour, the same one down the panel's edge, so the
-     box you are writing in says which mark you are answering. Falls back to
-     the accent for a passage with no mark left on it. */
-  .draft-area:focus {
+  .draft:focus {
     outline: none;
-    border-color: var(--panel-edge, var(--color-accent));
   }
 
-  .actions {
+  /**
+   * The chapter's own selection colour, in the panel too.
+   *
+   * The editor paints its own selection, so the warm wash over the prose
+   * belongs to a layer Mari draws. The panel's text has a real selection
+   * instead, and CodeMirror's own styling claims it: it sets anything focused
+   * inside the editor to `background-color: highlight !important`, the
+   * system's colour, which is where the blue came from. Reasonable for a
+   * stray form control in a widget; wrong for the box you write your prose in.
+   *
+   * Written through `.cm-content` with !important purely to outrank that rule.
+   * A plainer selector loses to it however it is spelled.
+   */
+  :global(.cm-content) .draft::selection,
+  :global(.cm-content) .draft:focus::selection,
+  :global(.cm-content) .slot .was::selection,
+  :global(.cm-content) .slot .band-text::selection {
+    background: var(--color-selection) !important;
+  }
+
+  /* The wording being replaced, when it has been asked for. */
+  .was {
+    padding: 0 0 var(--space-2);
+    margin-bottom: var(--space-2);
+    border-bottom: 1px dashed var(--color-border);
+    color: var(--color-text-muted);
+    font-family: var(--font-prose);
+    font-weight: var(--font-prose-weight);
+    font-size: 0.95em;
+    line-height: 1.7;
+    text-decoration: line-through;
+    text-decoration-color: rgba(235, 87, 87, 0.5);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .tally {
+    text-transform: none;
+    letter-spacing: 0;
+    font-size: 0.73rem;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .acts {
+    margin-left: auto;
     display: flex;
-    justify-content: flex-end;
+    align-items: center;
     gap: var(--space-2);
-    flex-shrink: 0;
   }
 
   .btn {
-    padding: 7px 14px;
+    padding: 5px 13px;
     border-radius: 6px;
     border: 1px solid var(--color-border);
-    background: transparent;
+    background: var(--color-surface);
     color: var(--color-text);
-    font-size: 0.85rem;
+    font-family: var(--font-ui);
+    font-size: 0.8rem;
+    text-transform: none;
+    letter-spacing: 0;
     cursor: pointer;
   }
 
@@ -833,115 +995,131 @@
     background: var(--color-hover);
   }
 
-  .btn.primary {
+  .btn.go {
     background: var(--color-action);
     border-color: var(--color-action);
     color: #fff;
   }
 
-  .btn.primary:hover {
+  .btn.go:hover {
     background: var(--color-action-hover);
     border-color: var(--color-action-hover);
   }
 
-  .history-link,
-  .back-link {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    align-self: flex-start;
-    border: none;
-    background: transparent;
-    color: var(--color-text-muted);
-    font-size: 0.8rem;
-    cursor: pointer;
-    padding: 4px 0;
-  }
-
-  .history-link:hover,
-  .back-link:hover {
-    color: var(--color-accent);
-  }
-
-  .compare-columns {
-    display: flex;
-    gap: var(--space-3);
-    flex: 1;
-    min-height: 0;
-  }
-
-  .column {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-
-  .column-label {
+  /**
+   * Comparing, in the same place. Stacked rather than two columns: the column
+   * is about sixty characters wide, and splitting it leaves each version too
+   * narrow to read as prose.
+   */
+  .band-label {
     display: flex;
     align-items: baseline;
     justify-content: space-between;
-    /* Wraps rather than squashing: the panel can be dragged narrow enough that
-       the name and the count will not share a line. */
     flex-wrap: wrap;
-    gap: 2px 8px;
-    font-size: 0.72rem;
+    gap: 2px var(--space-2);
+    margin-bottom: 3px;
+    font-size: 0.68rem;
     text-transform: uppercase;
-    letter-spacing: 0.04em;
+    letter-spacing: 0.08em;
     color: var(--color-text-muted);
   }
 
-  /* Not uppercased: these are numbers and a short phrase, and small-caps
-     digits beside a heading read as part of the heading. */
-  .column-count {
+  .band-label .n {
     text-transform: none;
     letter-spacing: 0;
     white-space: nowrap;
   }
 
-  /* Said plainly, without colouring it a verdict: shorter is the point of a
-     tightening pass and longer is the point of an expanding one, and the
-     panel has no way of knowing which this was. */
-  .length-change::before {
-    content: "·";
-    margin: 0 3px;
-  }
-
-  .length-change.grew,
-  .length-change.shrank {
-    color: var(--color-text);
-  }
-
-  .column-text {
-    flex: 1;
-    overflow-y: auto;
-    border: 1px solid var(--color-border);
-    border-radius: var(--radius);
-    background: var(--color-bg);
-    padding: var(--space-3);
+  .band-text {
     font-family: var(--font-prose);
-    font-size: 0.9rem;
-    line-height: 1.6;
+    font-weight: var(--font-prose-weight);
+    font-size: 0.97em;
+    line-height: 1.7;
     white-space: pre-wrap;
-    /* A long unbroken run (a pasted URL, or typing with no spaces) was
-       running off the side instead of wrapping. */
+    /* A pasted URL, or typing with no spaces, used to run off the side. */
     overflow-wrap: anywhere;
   }
 
-  .column-text .removed {
+  .band.old .band-text {
+    color: var(--color-text-muted);
+  }
+
+  .band-text .removed {
     background: rgba(235, 87, 87, 0.22);
     text-decoration: line-through;
     text-decoration-color: rgba(235, 87, 87, 0.6);
   }
 
-  .column-text .added {
+  .band-text .added {
     background: rgba(92, 184, 92, 0.22);
   }
 
+  /* The two wordings side by side, so a change can be read across rather than
+     scrolled between. Wraps to stacked when the column is too narrow to give
+     each of them room to read as prose. */
+  .bands {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2) var(--space-3);
+    padding-top: var(--space-2);
+  }
+
+  .band {
+    flex: 1 1 14rem;
+    min-width: 0;
+  }
+
+  .afterwards {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+    padding: var(--space-3) 0 0;
+  }
+
+  .after-label {
+    font-size: 0.68rem;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--color-text-muted);
+    margin-right: 3px;
+  }
+
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 9px;
+    border: 1px solid transparent;
+    border-radius: 999px;
+    background: none;
+    color: var(--color-text-muted);
+    font-family: var(--font-ui);
+    font-size: 0.74rem;
+    cursor: pointer;
+  }
+
+  .chip:hover {
+    background: var(--color-hover);
+  }
+
+  .chip.chosen {
+    border-color: var(--color-border);
+    background: var(--color-surface);
+    color: var(--color-text);
+  }
+
+  .chip-dot {
+    flex-shrink: 0;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+  }
+
+  /* Earlier wordings. */
   .history-list {
     list-style: none;
-    margin: 0;
+    margin: var(--space-2) 0 0;
     padding: 0;
     display: flex;
     flex-direction: column;
@@ -957,11 +1135,11 @@
     padding: var(--space-2) var(--space-3);
     border: 1px solid var(--color-border);
     /* The strip saying what the passage was marked as when this wording was
-       retired. Always this wide, coloured or not, so the rows line up whether
-       or not a version carries a mark. */
+       retired. Always this wide, coloured or not, so the rows line up. */
     border-left-width: 3px;
     border-radius: var(--radius);
     background: var(--color-bg);
+    font-family: var(--font-ui);
     cursor: pointer;
   }
 
