@@ -481,6 +481,13 @@
     return Number.isInteger(offset) ? Math.max(0, Math.min(offset, length)) : 0;
   }
 
+  let placeTimers: ReturnType<typeof setTimeout>[] = [];
+
+  function cancelPlaceRestore() {
+    for (const timer of placeTimers) clearTimeout(timer);
+    placeTimers = [];
+  }
+
   /**
    * Puts the writer back on the line they were on. Asking the editor to scroll
    * to a position rather than setting a pixel offset ourselves: it knows how
@@ -503,8 +510,7 @@
       const target = safePosition(place.top ?? place.cursor, view.state.doc.length);
       view.dispatch({ effects: EditorView.scrollIntoView(target, { y: "start" }) });
     };
-    setTimeout(goThere, 50);
-    setTimeout(goThere, 300);
+    placeTimers = [setTimeout(goThere, 50), setTimeout(goThere, 300)];
   }
 
   /**
@@ -1878,6 +1884,7 @@
 
   onDestroy(() => {
     if (syncTimeout) clearTimeout(syncTimeout);
+    cancelPlaceRestore();
     cancelScheduledMinimapDraw();
     minimapResizeObserver?.disconnect();
     clearTimeout(hoverClearTimeout);
@@ -1952,8 +1959,14 @@
       })),
     });
 
+    // A just-opened chapter may still be restoring its old reading position.
+    // Target the widget's top once, after CodeMirror measures the new layout.
+    cancelPlaceRestore();
     view.dispatch({
-      effects: setDraftSlot.of({ from: panel.chunk.from, to: panel.chunk.to, dom: host }),
+      effects: [
+        setDraftSlot.of({ from: panel.chunk.from, to: panel.chunk.to, dom: host }),
+        EditorView.scrollIntoView(panel.chunk.from, { y: "start", yMargin: 12 }),
+      ],
     });
     syncProseBleed();
 

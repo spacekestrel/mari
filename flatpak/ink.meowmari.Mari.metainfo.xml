@@ -93,6 +93,13 @@
   </requires>
 
   <releases>
+    <release version="0.6.6" date="2026-12-14">
+      <description>
+        <ul>
+          <li>The rewrite panel opens at the first line, even for long passages.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.6.5" date="2026-12-14">
       <description>
         <ul>

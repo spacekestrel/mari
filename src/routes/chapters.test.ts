@@ -86,6 +86,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   if (page) await unmount(page);
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -108,6 +109,35 @@ it("deletes the active chapter with an edit pending, then opens and saves two ot
     text: "Same words", highlights: [{ id: "C" }], drafts: { C: "C draft" }, notes: { C: "C note" },
   });
   expect(JSON.parse(localStorage.getItem("mari-unsaved-chapters")!)).toEqual({});
+});
+
+it("opens a long rewrite at its first line, overriding a pending chapter scroll only once", async () => {
+  const intro = "Before the passage.\n\n";
+  const passage = "Original passage.\n".repeat(50);
+  const draft = "Saved draft.\n".repeat(80);
+  files.set(first, packMariBundle({
+    text: intro + passage + "Afterwards.",
+    highlights: [{ id: "A", from: intro.length, to: intro.length + passage.length - 1, stateId: "rewrite" }],
+    drafts: { A: draft }, notes: {}, history: {},
+  }));
+  localStorage.setItem("mari-places", JSON.stringify({ [first]: { cursor: intro.length + 5, top: 0 } }));
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  await start();
+  const scroll = vi.spyOn(EditorView, "scrollIntoView");
+  editor().contentDOM.dispatchEvent(new KeyboardEvent("keydown", { altKey: true, key: "Enter", bubbles: true }));
+  await tick();
+  const box = document.querySelector<HTMLTextAreaElement>(".cm-draft-slot textarea")!;
+  expect(document.activeElement).toBe(box);
+  expect(box.value).toBe(draft);
+  expect([box.selectionStart, box.selectionEnd]).toEqual([0, 0]);
+  expect(scroll).toHaveBeenCalledWith(intro.length, expect.objectContaining({ y: "start" }));
+
+  box.value += "Still editing";
+  box.dispatchEvent(new Event("input", { bubbles: true }));
+  await tick();
+  await vi.advanceTimersByTimeAsync(350);
+  expect(scroll).toHaveBeenCalledTimes(1);
+  expect(box.selectionStart).toBe(box.value.length);
 });
 
 it("keeps the last keystroke and in-passage rewrite when switching immediately", async () => {

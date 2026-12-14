@@ -118,14 +118,10 @@
    * own, and keeping them together is what lets Ctrl+Z still work after a trip
    * through Compare, which takes the box off screen and builds a new one.
    *
-   * The caret starts at the end of the text, which is where a writer reading
-   * the passage back would carry on from.
+   * Start at the first line, even for a saved draft longer than the window.
    */
   let edits = $state<DraftHistory>(
-    untrack(() => {
-      const start = savedDraft ?? originalText;
-      return createDraftHistory({ text: start, from: start.length, to: start.length });
-    }),
+    untrack(() => createDraftHistory({ text: savedDraft ?? originalText, from: 0, to: 0 })),
   );
   const draftText = $derived(edits.present.text);
 
@@ -160,8 +156,9 @@
     const box = draftBox;
     if (!box || box === document.activeElement) return;
     const { from, to } = untrack(() => edits.present);
-    box.focus();
     box.setSelectionRange(from, to);
+    // The editor positions the panel. Don't let focus scroll past its header.
+    box.focus({ preventScroll: true });
   });
 
   // A switch or close can unmount the panel on the very next event. Hand
