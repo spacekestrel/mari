@@ -66,8 +66,6 @@
   let currentChunkHistory = $state<Record<string, ChunkVersion[]>>({});
   // Seeds a freshly-(re)constructed Editor instance's per-chunk notes.
   let currentChunkNotes = $state<Record<string, string>>({});
-  // ...and the rewrites it had part-written but not yet put in.
-  let currentChunkDrafts = $state<Record<string, string>>({});
   // Set while a `.mari` bundle is the open document. Carries the parts this
   // build doesn't recognise so saving preserves them rather than stripping
   // whatever a newer version wrote.
@@ -156,17 +154,9 @@
   });
 
   /**
-   * True if the open chapter has work in it that disk doesn't have. `dirty`
-   * alone isn't enough: the editor debounces its content sync, and a synopsis
-   * or plan still being typed hasn't been handed over yet, so settle both
-   * before deciding.
-   *
-   * Strictly this chapter. It used to count chapters set aside elsewhere as
-   * well, which meant one unsaved chapter anywhere made every other chapter
-   * look unsaved on the way out: the saved one was filed away too, restored on
-   * the next launch as work in progress, and opened with the unsaved dot
-   * showing. Those other chapters are already safe either way, written out by
-   * the `persistSetAside` that follows this whatever it answers.
+   * True if anything would be lost by closing now. `dirty` alone isn't enough:
+   * the editor debounces its content sync, and a synopsis or plan still being
+   * typed hasn't been handed over yet, so settle both before deciding.
    */
   function hasUnsavedWork(): boolean {
     editorRef?.flushChapterHeader();
@@ -175,7 +165,9 @@
       text = latest;
       dirty = true;
     }
-    return dirty;
+    // Chapters you moved away from without saving count too, since they only
+    // exist in memory, so closing would take them with it.
+    return dirty || setAside.size > 0;
   }
 
   /**
@@ -189,8 +181,6 @@
     editorRef?.setPendingHighlights([]);
     currentChunkNotes = {};
     editorRef?.setPendingChunkNotes({});
-    currentChunkDrafts = {};
-    editorRef?.setPendingChunkDrafts({});
     currentChunkHistory = {};
     editorRef?.setPendingChunkHistory({});
     currentSynopsis = emptySynopsis();
@@ -267,16 +257,6 @@
     if (note) next[chunkId] = note;
     else delete next[chunkId];
     currentChunkNotes = next;
-    dirty = true;
-  }
-
-  // A rewrite in progress is work like any other, so the chapter counts as
-  // changed while one is sitting in the box unfinished.
-  function handleChunkDraftChange(chunkId: string, text: string | null) {
-    const next = { ...currentChunkDrafts };
-    if (text) next[chunkId] = text;
-    else delete next[chunkId];
-    currentChunkDrafts = next;
     dirty = true;
   }
 
@@ -502,8 +482,14 @@
   async function confirmDiscardIfDirty(action: string): Promise<boolean> {
     rememberPlace();
     // The stored words can be empty while the page still shows the chapter.
-    // Save what is on the screen, the same way closing the window does.
-    if (!hasUnsavedWork()) return true;
+    // Take the words off the page before deciding what to file away.
+    editorRef?.flushChapterHeader();
+    const latest = editorRef?.getValue();
+    if (latest !== undefined && latest !== text) {
+      text = latest;
+      dirty = true;
+    }
+    if (!dirty) return true;
 
     if (!activePath) {
       return new Promise((resolve) => {
@@ -880,7 +866,6 @@
       text,
       highlights: editorRef?.flushHighlights() ?? currentHighlights,
       notes: currentChunkNotes,
-      drafts: currentChunkDrafts,
       history: currentChunkHistory,
       synopsis: currentSynopsis,
       cuts: currentCuts,
@@ -901,8 +886,6 @@
     editorRef?.setPendingHighlights(bundle.highlights);
     currentChunkNotes = bundle.notes;
     editorRef?.setPendingChunkNotes(bundle.notes);
-    currentChunkDrafts = bundle.drafts;
-    editorRef?.setPendingChunkDrafts(bundle.drafts);
     currentChunkHistory = bundle.history;
     editorRef?.setPendingChunkHistory(bundle.history);
     currentSynopsis = bundle.synopsis;
@@ -1193,8 +1176,6 @@
           onChunkHistoryChange={handleChunkHistoryChange}
           initialChunkNotes={currentChunkNotes}
           onChunkNoteChange={handleChunkNoteChange}
-          initialChunkDrafts={currentChunkDrafts}
-          onChunkDraftChange={handleChunkDraftChange}
           initialWorked={currentWorked}
           onWorkedChange={handleWorkedChange}
           focusMode={distractionFree}

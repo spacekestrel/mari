@@ -16,7 +16,6 @@ import type { StoredWorked } from "./workedMarks";
  *   highlights.json    revision marks
  *   notes.json         per-passage notes
  *   history.json       replaced drafts and moves
- *   drafts.json        rewrites still being written, not yet put in
  *   worked.json        where the passages you have reworked sit
  *   synopsis.json      what this chapter is about
  *   ...                anything a later version adds
@@ -37,10 +36,9 @@ const HISTORY = "history.json";
 const SYNOPSIS = "synopsis.json";
 const CUTS = "cuts.json";
 const WORKED = "worked.json";
-const DRAFTS = "drafts.json";
 
 /** Files this build understands; everything else is preserved verbatim. */
-const KNOWN_PARTS = new Set([MANIFEST, CONTENT, HIGHLIGHTS, NOTES, HISTORY, SYNOPSIS, CUTS, WORKED, DRAFTS]);
+const KNOWN_PARTS = new Set([MANIFEST, CONTENT, HIGHLIGHTS, NOTES, HISTORY, SYNOPSIS, CUTS, WORKED]);
 
 /**
  * What this chapter is, held as two separate things.
@@ -173,34 +171,12 @@ export interface MariBundle {
   cuts: MariCut[];
   /** Passages that have been reworked, and so carry a bracket in the margin. */
   worked: StoredWorked[];
-  /**
-   * Rewrites part-written and not yet put in, by passage id.
-   *
-   * A draft in the box is work, the same as anything else here. Held only
-   * until it is put in or thrown away, but held properly in the meantime:
-   * leaving the chapter, or the app, is not a decision to abandon it.
-   */
-  drafts: Record<string, string>;
   manifest: MariManifest;
   /**
    * Parts from a newer (or simply unknown) version, kept byte-for-byte so
    * saving doesn't destroy them. Callers never need to look at this.
    */
   unknownParts: Record<string, Uint8Array>;
-}
-
-/**
- * Drafts, with anything that isn't one dropped. Written by hand or by an older
- * build, the part could hold anything; a passage id pointing at a number would
- * otherwise reach the box as text and throw.
- */
-function normalizeDrafts(raw: unknown): Record<string, string> {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
-  const out: Record<string, string> = {};
-  for (const [id, text] of Object.entries(raw as Record<string, unknown>)) {
-    if (typeof text === "string" && text.length > 0) out[id] = text;
-  }
-  return out;
 }
 
 function parseJson<T>(bytes: Uint8Array | undefined, fallback: T): T {
@@ -227,7 +203,6 @@ export function packMariBundle(bundle: {
   synopsis?: MariSynopsis;
   cuts?: MariCut[];
   worked?: StoredWorked[];
-  drafts?: Record<string, string>;
   manifest?: Partial<MariManifest>;
   unknownParts?: Record<string, Uint8Array>;
 }): Uint8Array {
@@ -256,7 +231,6 @@ export function packMariBundle(bundle: {
     [SYNOPSIS]: strToU8(JSON.stringify(bundle.synopsis ?? emptySynopsis())),
     [CUTS]: strToU8(JSON.stringify(bundle.cuts ?? [])),
     [WORKED]: strToU8(JSON.stringify(bundle.worked ?? [])),
-    [DRAFTS]: strToU8(JSON.stringify(bundle.drafts ?? {})),
   };
 
   return zipSync(files, { level: 6 });
@@ -284,7 +258,6 @@ export function unpackMariBundle(bytes: Uint8Array): MariBundle {
     synopsis: normalizeSynopsis(parseJson<MariSynopsis>(files[SYNOPSIS], emptySynopsis())),
     cuts: normalizeCuts(parseJson<MariCut[]>(files[CUTS], [])),
     worked: normalizeWorked(parseJson<StoredWorked[]>(files[WORKED], [])),
-    drafts: normalizeDrafts(parseJson<Record<string, string>>(files[DRAFTS], {})),
     manifest,
     unknownParts,
   };
