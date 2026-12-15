@@ -12,8 +12,8 @@
  */
 
 /** Characters that would otherwise be read back as formatting they never were. */
-function escapeMarkdown(text: string): string {
-  return text.replace(/([*_~`[\]])/g, "\\$1");
+function escapeMarkdown(text: string, rich: boolean): string {
+  return text.replace(rich ? /[\\*_~<`]/g : /[*_~`[\]]/g, "\\$&");
 }
 
 /** Collapses the runs of whitespace and newlines HTML is written with. */
@@ -30,23 +30,57 @@ function wrap(inner: string, marker: string): string {
   return `${lead}${marker}${core}${marker}${tail}`;
 }
 
-function childrenToMarkdown(node: Node, listDepth: number): string {
+/** Word and Google Docs often put all three styles on a single span. */
+function styledText(el: HTMLElement, text: string, rich: boolean): string {
+  if (!text.trim()) return text;
+  const tag = el.tagName.toLowerCase();
+  const css = el.style;
+  const weight = css?.fontWeight;
+  // Docs wraps even plain paragraphs in <b style="font-weight:normal">.
+  const bold = weight
+    ? weight === "bold" || weight === "bolder" || Number(weight) >= 600
+    : tag === "strong" || tag === "b";
+  const italic = css?.fontStyle
+    ? /^(italic|oblique)/.test(css.fontStyle)
+    : tag === "em" || tag === "i";
+  const strike = tag === "s" || tag === "del" || tag === "strike" ||
+    /line-through/.test(`${css?.textDecoration} ${css?.textDecorationLine}`);
+
+  // In a rich editor these tags are consumed immediately. Unlike runs of
+  // asterisks, they remain unambiguous when differently styled words touch.
+  // Keep them on the same line or Markdown reads them as a raw HTML block.
+  if (rich && (strike || italic || bold)) {
+    return text.replace(/[^\n]+/g, (line) => {
+      if (!line.trim()) return line;
+      if (strike) line = `<del>${line}</del>`;
+      if (italic) line = `<em>${line}</em>`;
+      if (bold) line = `<strong>${line}</strong>`;
+      return line;
+    });
+  }
+  if (strike) text = wrap(text, "~~");
+  if (italic) text = wrap(text, "*");
+  if (bold) text = wrap(text, "**");
+  return text;
+}
+
+function childrenToMarkdown(node: Node, listDepth: number, rich: boolean): string {
   let out = "";
   node.childNodes.forEach((child) => {
-    out += nodeToMarkdown(child, listDepth);
+    out += nodeToMarkdown(child, listDepth, rich);
   });
   return out;
 }
 
-function nodeToMarkdown(node: Node, listDepth: number): string {
+function nodeToMarkdown(node: Node, listDepth: number, rich: boolean): string {
   if (node.nodeType === Node.TEXT_NODE) {
-    return escapeMarkdown(flatten(node.textContent ?? ""));
+    return escapeMarkdown(flatten(node.textContent ?? ""), rich);
   }
   if (node.nodeType !== Node.ELEMENT_NODE) return "";
 
   const el = node as HTMLElement;
   const tag = el.tagName.toLowerCase();
-  const inner = () => childrenToMarkdown(el, listDepth);
+  const inner = () => styledText(el, childrenToMarkdown(el, listDepth, rich), rich);
 
   switch (tag) {
     case "script":
@@ -69,18 +103,8 @@ function nodeToMarkdown(node: Node, listDepth: number): string {
     case "h6":
       return `\n\n${"#".repeat(Number(tag[1]))} ${inner().trim()}\n\n`;
 
-    case "strong":
-    case "b":
-      return wrap(inner(), "**");
-    case "em":
-    case "i":
-      return wrap(inner(), "*");
-    case "del":
-    case "s":
-    case "strike":
-      return wrap(inner(), "~~");
     case "code":
-      return wrap(inner(), "`");
+      return rich ? inner() : wrap(inner(), "`");
 
     case "a": {
       const href = el.getAttribute("href");
@@ -107,7 +131,7 @@ function nodeToMarkdown(node: Node, listDepth: number): string {
       const indent = "  ".repeat(Math.max(0, listDepth));
       const marker =
         parent === "ol" ? `${Array.from(el.parentElement!.children).indexOf(el) + 1}. ` : "- ";
-      const body = childrenToMarkdown(el, listDepth + 1).trim();
+      const body = styledText(el, childrenToMarkdown(el, listDepth + 1, rich), rich).trim();
       return `${indent}${marker}${body}\n`;
     }
 
@@ -121,8 +145,6 @@ function nodeToMarkdown(node: Node, listDepth: number): string {
     case "tr":
       return `\n\n${inner().trim()}\n\n`;
 
-    // Anything else contributes its text and nothing else: spans, fonts,
-    // colours and Word's own wrappers have no meaning in a manuscript.
     default:
       return inner();
   }
@@ -134,13 +156,13 @@ function nodeToMarkdown(node: Node, listDepth: number): string {
  * Returns an empty string when there's nothing worth taking, so the caller can
  * fall back to the plain-text version rather than pasting nothing.
  */
-export function htmlToMarkdown(html: string): string {
+export function htmlToMarkdown(html: string, rich = false): string {
   if (!html.trim()) return "";
   const doc = new DOMParser().parseFromString(html, "text/html");
   const body = doc.body;
   if (!body) return "";
 
-  return childrenToMarkdown(body, 0)
+  return childrenToMarkdown(body, 0, rich)
     .replace(/[ \t]+\n/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
     .replace(/[ \t]{2,}/g, " ")

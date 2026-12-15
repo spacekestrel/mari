@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { markdownSlice, toggleStyle } from "$lib/inlineStyles";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { mount, tick, unmount } from "svelte";
 import { EditorView } from "@codemirror/view";
@@ -126,28 +127,27 @@ it("opens a long rewrite at its first line, overriding a pending chapter scroll 
   const scroll = vi.spyOn(EditorView, "scrollIntoView");
   editor().contentDOM.dispatchEvent(new KeyboardEvent("keydown", { altKey: true, key: "Enter", bubbles: true }));
   await tick();
-  const box = document.querySelector<HTMLTextAreaElement>(".cm-draft-slot textarea")!;
-  expect(document.activeElement).toBe(box);
-  expect(box.value).toBe(draft);
-  expect([box.selectionStart, box.selectionEnd]).toEqual([0, 0]);
+  const box = EditorView.findFromDOM(document.querySelector(".cm-draft-slot .cm-content")!)!;
+  expect(document.activeElement).toBe(box.contentDOM);
+  expect(box.state.doc.toString()).toBe(draft);
+  expect([box.state.selection.main.from, box.state.selection.main.to]).toEqual([0, 0]);
   expect(scroll).toHaveBeenCalledWith(intro.length, expect.objectContaining({ y: "start" }));
 
-  box.value += "Still editing";
-  box.dispatchEvent(new Event("input", { bubbles: true }));
+  box.dispatch(box.state.update({ selection: { anchor: box.state.doc.length } }));
+  box.dispatch(box.state.replaceSelection("Still editing"));
   await tick();
   await vi.advanceTimersByTimeAsync(350);
   expect(scroll).toHaveBeenCalledTimes(1);
-  expect(box.selectionStart).toBe(box.value.length);
+  expect(box.state.selection.main.from).toBe(box.state.doc.length);
 });
 
 it("keeps the last keystroke and in-passage rewrite when switching immediately", async () => {
   await start();
   editor().contentDOM.dispatchEvent(new KeyboardEvent("keydown", { altKey: true, key: "Enter", bubbles: true }));
   await tick();
-  const box = document.querySelector<HTMLTextAreaElement>(".cm-draft-slot textarea")!;
-  expect(box.value).toBe("A draft");
-  box.value = "Unfinished rewrite";
-  box.dispatchEvent(new Event("input", { bubbles: true }));
+  const box = EditorView.findFromDOM(document.querySelector(".cm-draft-slot .cm-content")!)!;
+  expect(box.state.doc.toString()).toBe("A draft");
+  box.dispatch({ changes: { from: 0, to: box.state.doc.length, insert: "Unfinished rewrite" } });
   await open(second);
   editor().dispatch({ changes: { from: 0, insert: "Last edit. " } });
   await open(first);
@@ -218,4 +218,43 @@ it("keeps edits made during a save when switching and restarting", async () => {
   expect(editor().state.doc.toString()).toBe("Before closing. Same words");
   await open(first);
   expect(editor().state.doc.toString()).toBe("Unsaved. Saved. Delete me");
+});
+
+it("keeps a formatting-only change with its note, draft and highlight on reopen", async () => {
+  files.set(first, chapter("*Delete* me", "A"));
+  await start();
+  expect(editor().state.doc.toString()).toBe("Delete me");
+  editor().dispatch({ selection: { anchor: 7, head: 9 } });
+  toggleStyle(editor(), "bold");
+  await open(second);
+  await open(first);
+  expect(markdownSlice(editor().state)).toBe("*Delete* **me**");
+  window.dispatchEvent(new KeyboardEvent("keydown", { ctrlKey: true, code: "KeyS" }));
+  await vi.waitFor(() => expect(unpackMariBundle(files.get(first)!)).toMatchObject({
+    text: "*Delete* **me**", notes: { A: "A note" }, drafts: { A: "A draft" },
+    highlights: [{ id: "A", from: 0, to: 15 }],
+  }));
+});
+
+it("compares formatted words and saves both the replacement and the previous wording", async () => {
+  files.set(first, chapter("*Delete* me", "A"));
+  await start();
+  editor().contentDOM.dispatchEvent(new KeyboardEvent("keydown", { altKey: true, key: "Enter", bubbles: true }));
+  await tick();
+  const draft = EditorView.findFromDOM(document.querySelector(".cm-draft-slot .cm-content")!)!;
+  draft.dispatch({ selection: { anchor: 0, head: draft.state.doc.length } });
+  toggleStyle(draft, "bold");
+  const advance = async () => {
+    document.querySelector<HTMLButtonElement>(".cm-draft-slot .btn.go")!.click();
+    await tick();
+  };
+  await advance();
+  expect(document.querySelector(".cm-draft-slot .old .italic")?.textContent).toBe("Delete");
+  expect(Array.from(document.querySelectorAll(".cm-draft-slot .new .bold"), el => el.textContent).join("")).toBe("A draft");
+  await advance();
+  expect(markdownSlice(editor().state)).toBe("**A draft**");
+  window.dispatchEvent(new KeyboardEvent("keydown", { ctrlKey: true, code: "KeyS" }));
+  await vi.waitFor(() => expect(unpackMariBundle(files.get(first)!)).toMatchObject({
+    text: "**A draft**", history: { A: [{ text: "*Delete* me" }] },
+  }));
 });

@@ -1,28 +1,27 @@
 <script lang="ts">
-  import { tick, untrack } from "svelte";
+  import { untrack } from "svelte";
+  import { EditorState } from "@codemirror/state";
+  import { EditorView, keymap, placeholder } from "@codemirror/view";
+  import { history as editHistory, redo, standardKeymap, undo } from "@codemirror/commands";
   import { diffWordsWithSpace } from "diff";
+  import { inlineRuns } from "$lib/inlineMarkdown";
   import Icon from "./Icon.svelte";
   import type { ChunkVersion } from "$lib/chunkHistory";
   import { countWords } from "$lib/wordcount";
   import { HIGHLIGHT_STATES, migrateStateId } from "$lib/highlightStates";
   import { i18n, highlightLabel } from "$lib/i18n.svelte";
-  import {
-    createDraftHistory,
-    recordDraftEdit,
-    redoDraft,
-    undoDraft,
-    type DraftHistory,
-  } from "$lib/draftHistory";
   import FormatBar from "./FormatBar.svelte";
+  import { isBlockActive, type Block, type Inline } from "$lib/markdownFormat";
+  import { richCopy } from "$lib/richCopy";
   import {
-    isBlockActive,
-    isInlineActive,
-    toggleBlock,
-    toggleInline,
-    type Block,
-    type Edit,
-    type Inline,
-  } from "$lib/markdownFormat";
+    inlineStyles,
+    markdownSlice,
+    readInline,
+    styleActive,
+    stylesChanged,
+    toggleBlockStyle,
+    toggleStyle,
+  } from "$lib/inlineStyles";
 
   interface Props {
     originalText: string; // the chunk's current live text
@@ -113,267 +112,125 @@
    */
   const sideBySide = $derived(mode === "compare" || (mode === "history" && viewingVersion !== null));
 
-  /**
-   * The draft and its undo trail, held as one thing: the trail is the draft's
-   * own, and keeping them together is what lets Ctrl+Z still work after a trip
-   * through Compare, which takes the box off screen and builds a new one.
-   *
-   * Start at the first line, even for a saved draft longer than the window.
-   */
-  let edits = $state<DraftHistory>(
-    untrack(() => createDraftHistory({ text: savedDraft ?? originalText, from: 0, to: 0 })),
-  );
-  const draftText = $derived(edits.present.text);
-
-  /** The box itself, so undo can put the caret back where the words changed. */
-  let draftBox = $state<HTMLTextAreaElement | null>(null);
-
-  /** The panel itself, which takes the focus when there is no box to type in. */
+  let draftText = $state(untrack(() => savedDraft ?? originalText));
+  let draftBox = $state<HTMLDivElement | null>(null);
   let slotEl = $state<HTMLDivElement | null>(null);
+  let draftView: EditorView | null = null;
+  let resume: EditorState | undefined;
 
-  /**
-   * Puts the caret in the box whenever the draft comes on screen: opening the
-   * panel, and coming back from Compare with Keep tweaking. Both are the
-   * writer asking to write, so the box should be ready for them.
-   *
-   * It is also what keeps Ctrl+Z within reach. The panel only hears a key
-   * while the focus is somewhere inside it, and Keep tweaking removes the very
-   * button that was clicked, which left the focus on the page body, and the
-   * draft with no undo, in exactly the place it was most wanted.
-   *
-   * Reads `edits` untracked: the caret is restored to where it last stood, and
-   * this must not run again on every keystroke and fight for it.
-   */
+  function createDraft(markdown: string) {
+    const { text, spans } = readInline(markdown);
+    return EditorState.create({
+      doc: text,
+      extensions: [
+        editHistory(),
+        EditorView.theme({
+          "&": { height: "auto", backgroundColor: "transparent" },
+          ".cm-scroller": { font: "inherit", overflow: "visible", padding: "0" },
+          ".cm-content": { caretColor: "var(--color-text)", padding: "0", minHeight: "2.6em" },
+          ".cm-line": { padding: "0" },
+        }),
+        inlineStyles(spans),
+        richCopy(),
+        keymap.of(standardKeymap),
+        EditorView.lineWrapping,
+        placeholder(i18n.t.draft.placeholder),
+        EditorView.contentAttributes.of({ "aria-label": i18n.t.draft.draft, tabindex: "0" }),
+        EditorView.updateListener.of((update) => {
+          const changed = update.docChanged || stylesChanged(update);
+          if (changed) {
+            // A chapter switch can unmount us on the very next event.
+            draftText = markdownSlice(update.state);
+            onDraftChange?.(draftText === originalText ? null : draftText);
+          }
+          if (changed || update.selectionSet || update.focusChanged || update.geometryChanged) {
+            positionFormatBar(update.view);
+          }
+        }),
+        EditorView.domEventHandlers({
+          scroll: (_, view) => positionFormatBar(view),
+        }),
+      ],
+    });
+  }
+
+  // The enclosing widget is non-editable and ignores events from its children.
+  // Only this editor's content is editable, with its own selection and history.
   $effect(() => {
     if (mode !== "write") {
-      // Comparing and the version list have no box to type in, so the panel
-      // itself takes the focus. Without it nothing inside the panel is
-      // focused, and the panel never hears Esc.
+      // Keep Esc working even when the button just pressed has disappeared.
+      viewingVersion;
       const panel = slotEl;
-      if (panel && !panel.contains(document.activeElement)) panel.focus();
+      if (panel && !panel.contains(document.activeElement)) panel.focus({ preventScroll: true });
       return;
     }
     const box = draftBox;
-    if (!box || box === document.activeElement) return;
-    const { from, to } = untrack(() => edits.present);
-    box.setSelectionRange(from, to);
-    // The editor positions the panel. Don't let focus scroll past its header.
-    box.focus({ preventScroll: true });
+    if (!box) return;
+    const state = resume ?? untrack(() => createDraft(draftText));
+    const view = new EditorView({ parent: box, state });
+    draftView = view;
+    // A new state starts at the first line. focus() leaves scrolling to the chapter.
+    view.focus();
+    return () => {
+      // Compare and history take the editor off screen, not its undo trail.
+      resume = view.state;
+      draftView = null;
+      view.destroy();
+      formatBar = null;
+    };
   });
 
-  // A switch or close can unmount the panel on the very next event. Hand
-  // the words over immediately, including edits made by undo and formatting.
-  function updateDraft(next: DraftHistory) {
-    edits = next;
-    const text = next.present.text;
-    onDraftChange?.(text === originalText ? null : text);
-  }
-
-  /**
-   * The box is as tall as the words in it.
-   *
-   * It stands where a paragraph stood, so it should read like one: a passage
-   * of seventy words wants seventy words of room, not a short box with the
-   * rest of them scrolled out of sight. Height is cleared before it is
-   * measured, because a box already stretched to fit reports its current
-   * height rather than what its contents need.
-   */
-  function fitHeight() {
-    const box = draftBox;
-    if (box) {
-      box.style.height = "auto";
-      box.style.height = `${box.scrollHeight}px`;
-    }
-    onResize?.();
-  }
-
-  // Anything that changes how much room the panel wants: the draft itself,
-  // the mode, and unfolding the old wording above it.
+  // The editor grows with its contents, including when a font change rewraps a line.
   $effect(() => {
-    draftText;
-    mode;
-    showWas;
-    tick().then(fitHeight);
+    if (!slotEl) return;
+    const observer = new ResizeObserver(() => onResize?.());
+    observer.observe(slotEl);
+    return () => observer.disconnect();
   });
 
-  function handleDraftInput(event: Event) {
-    const box = event.currentTarget as HTMLTextAreaElement;
-    updateDraft(recordDraftEdit(
-      edits,
-      { text: box.value, from: box.selectionStart, to: box.selectionEnd },
-      Date.now(),
-    ));
-    // The words under the selection changed, so what the buttons should read
-    // as applied may have changed with them.
-    refreshFormatState();
-  }
-
-  /**
-   * Bold, italic and the rest, over a selection in the draft.
-   *
-   * The same bar the chapter itself uses, and the same rules behind it: a
-   * rewrite is Markdown exactly as the prose is, so formatting it is the same
-   * job. Kept to the bar rather than given keys of its own, because that is
-   * how formatting works everywhere else in Mari.
-   *
-   * It follows the selected words the way the chapter's own does, which takes
-   * some doing over a textarea (see selectionPoint below).
-   */
-  let formatBar = $state<{ x: number; y: number } | null>(null);
+  let formatBar = $state<{ x: number; y: number; boundary: number } | null>(null);
   let formatActive = $state<{ inline: Inline[]; block: Block | null }>({ inline: [], block: null });
 
-  function refreshFormatState() {
-    const box = draftBox;
-    if (!box) return;
-    const text = box.value;
-    const from = box.selectionStart;
-    const to = box.selectionEnd;
-    formatActive = {
-      inline: (["bold", "italic", "strike"] as Inline[]).filter((kind) =>
-        isInlineActive(text, from, to, kind),
-      ),
-      block:
-        (["heading1", "heading2", "quote"] as Block[]).find((kind) =>
-          isBlockActive(text, from, kind),
-        ) ?? null,
-    };
-  }
-
-  /**
-   * Everything that decides where a character lands, so the hidden copy below
-   * breaks its lines in exactly the same places as the real box.
-   */
-  const MIRRORED_STYLES = [
-    "font-family",
-    "font-size",
-    "font-weight",
-    "font-style",
-    "font-variant",
-    "letter-spacing",
-    "word-spacing",
-    "line-height",
-    "text-indent",
-    "text-transform",
-    "padding-top",
-    "padding-right",
-    "padding-bottom",
-    "padding-left",
-    "border-top-width",
-    "border-right-width",
-    "border-bottom-width",
-    "border-left-width",
-  ];
-
-  /**
-   * Where the selected words sit on screen.
-   *
-   * A textarea draws its own text and will not say where any of it ended up:
-   * there is no range to measure, the way there is over the chapter. So the
-   * draft is laid out a second time in a hidden copy of the box, styled down
-   * to the font and the wrapping, and the position is read off that.
-   *
-   * Without this the bar had nowhere to go but a fixed spot at the top of the
-   * panel, which sat on the title and the close button and told the writer
-   * nothing about which words it was going to act on.
-   */
-  function selectionPoint(box: HTMLTextAreaElement): { x: number; y: number } | null {
-    const style = getComputedStyle(box);
-    const mirror = document.createElement("div");
-    for (const property of MIRRORED_STYLES) {
-      mirror.style.setProperty(property, style.getPropertyValue(property));
-    }
-    mirror.style.position = "absolute";
-    mirror.style.top = "0";
-    mirror.style.left = "0";
-    mirror.style.visibility = "hidden";
-    mirror.style.pointerEvents = "none";
-    mirror.style.whiteSpace = "pre-wrap";
-    mirror.style.overflowWrap = "break-word";
-    mirror.style.boxSizing = "border-box";
-    // clientWidth leaves out the border and any scrollbar, which is exactly
-    // the width the real text is being wrapped into.
-    mirror.style.width = `${box.clientWidth}px`;
-
-    mirror.textContent = box.value.slice(0, box.selectionStart);
-    const marker = document.createElement("span");
-    // A selection running to the very end has nothing after it to give the
-    // span a height, so it is stood up by a single character instead.
-    marker.textContent = box.value.slice(box.selectionStart, box.selectionEnd) || ".";
-    mirror.appendChild(marker);
-
-    document.body.appendChild(mirror);
-    const markerBox = marker.getBoundingClientRect();
-    const mirrorBox = mirror.getBoundingClientRect();
-    document.body.removeChild(mirror);
-    if (markerBox.height === 0) return null;
-
-    const rect = box.getBoundingClientRect();
-    return {
-      // The first line of a selection spanning several, which is where the
-      // writer's eye is and what the chapter's own bar follows.
-      x: rect.left + (markerBox.left - mirrorBox.left) + Math.min(markerBox.width, box.clientWidth) / 2,
-      y: rect.top + (markerBox.top - mirrorBox.top) - box.scrollTop,
-    };
-  }
-
-  function showFormatBar() {
-    const box = draftBox;
-    if (!box || box.selectionStart === box.selectionEnd) {
+  function positionFormatBar(view: EditorView) {
+    if (!view.hasFocus || view.state.selection.main.empty) {
       formatBar = null;
       return;
     }
-    refreshFormatState();
-
-    const point = selectionPoint(box);
-    const rect = box.getBoundingClientRect();
-    if (!point) {
-      formatBar = null;
-      return;
-    }
-    // Selections scrolled out of the box keep the bar at the nearest edge
-    // rather than letting it wander off over the rest of the app.
-    formatBar = {
-      x: point.x,
-      y: Math.min(Math.max(point.y, rect.top), rect.bottom),
-    };
-  }
-
-  /** Deferred: the box hasn't finished moving its selection while the event runs. */
-  function showFormatBarSoon() {
-    setTimeout(showFormatBar, 0);
-  }
-
-  /**
-   * Writes a formatting change into the draft through the undo trail, so one
-   * Ctrl+Z takes the formatting off again rather than it being the one change
-   * in the box that cannot be undone.
-   */
-  function applyFormatEdit(edit: Edit) {
-    const box = draftBox;
-    if (!box) return;
-    const next = box.value.slice(0, edit.from) + edit.insert + box.value.slice(edit.to);
-    updateDraft(recordDraftEdit(edits, { text: next, from: edit.selectFrom, to: edit.selectTo }, Date.now()));
-
-    tick().then(() => {
-      draftBox?.focus();
-      draftBox?.setSelectionRange(edit.selectFrom, edit.selectTo);
-      // The same words stay selected, so the bar stays up and can be pressed
-      // again, turning italic back off without reselecting.
-      showFormatBar();
+    view.requestMeasure({
+      key: positionFormatBar,
+      read() {
+        const selection = window.getSelection();
+        if (!view.hasFocus || !selection?.rangeCount || selection.isCollapsed) return null;
+        const rect = selection.getRangeAt(0).getBoundingClientRect();
+        if (!rect.height || rect.bottom < 0 || rect.top > window.innerHeight) return null;
+        const boundary = Math.max(8, view.dom.getBoundingClientRect().top);
+        return { x: rect.left + rect.width / 2, y: Math.max(boundary, rect.top), boundary };
+      },
+      write(point) {
+        formatBar = point;
+        if (!point) return;
+        const { state } = view;
+        const line = state.doc.lineAt(state.selection.main.from).text;
+        formatActive = {
+          inline: (["bold", "italic", "strike"] as Inline[]).filter((kind) => styleActive(state, kind)),
+          block: (["heading1", "heading2", "quote"] as Block[]).find((kind) =>
+            isBlockActive(line, 0, kind),
+          ) ?? null,
+        };
+      },
     });
   }
 
   function applyInline(kind: Inline) {
-    const box = draftBox;
-    if (!box) return;
-    const edit = toggleInline(box.value, box.selectionStart, box.selectionEnd, kind);
-    if (edit) applyFormatEdit(edit);
+    if (!draftView) return;
+    toggleStyle(draftView, kind);
+    draftView.focus();
   }
 
   function applyBlock(kind: Block) {
-    const box = draftBox;
-    if (!box) return;
-    applyFormatEdit(toggleBlock(box.value, box.selectionStart, kind, box.selectionEnd));
+    if (!draftView) return;
+    toggleBlockStyle(draftView, kind);
+    draftView.focus();
   }
 
   /**
@@ -390,27 +247,12 @@
     return /^Key([A-Z])$/.exec(event.code)?.[1] ?? null;
   }
 
-  /** Moves the draft to another step and puts the caret back with it. */
-  async function goToStep(next: DraftHistory | null) {
-    if (!next) return;
-    updateDraft(next);
-    // The box's contents are written by Svelte, so the caret can only be set
-    // once that has happened.
-    await tick();
-    draftBox?.focus();
-    draftBox?.setSelectionRange(next.present.from, next.present.to);
-  }
-
   /**
    * Ctrl+Z and Ctrl+Shift+Z (or Ctrl+Y) over the draft.
    *
    * On the panel rather than the box so it still answers when the focus is on
    * one of the panel's own buttons, and only while the draft is on screen:
    * stepping through text nobody can see would be worse than doing nothing.
-   *
-   * The key is always taken, never passed on: the textarea's own undo is
-   * half-working here, and letting both run would leave the box showing one
-   * thing and the trail holding another.
    */
   function handlePanelKeydown(event: KeyboardEvent) {
     /**
@@ -427,17 +269,15 @@
       return;
     }
 
-    if (mode !== "write") return;
+    if (mode !== "write" || !draftView || event.defaultPrevented) return;
     if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
 
     const key = editingKey(event);
-    if (key === "Z") {
-      event.preventDefault();
-      goToStep(event.shiftKey ? redoDraft(edits) : undoDraft(edits));
-    } else if (key === "Y" && !event.shiftKey) {
-      event.preventDefault();
-      goToStep(redoDraft(edits));
-    }
+    if (key !== "Z" && !(key === "Y" && !event.shiftKey)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const command = key === "Y" || event.shiftKey ? redo : undo;
+    if (command(draftView)) draftView.focus();
   }
 
   function handleSaveDraft() {
@@ -480,24 +320,33 @@
     }
   }
 
-  interface DiffRun {
-    text: string;
-    changed: boolean;
-  }
-
-  function buildDiff(oldText: string, newText: string): { left: DiffRun[]; right: DiffRun[] } {
-    const parts = diffWordsWithSpace(oldText, newText);
-    const left: DiffRun[] = [];
-    const right: DiffRun[] = [];
-    for (const part of parts) {
-      if (part.removed) left.push({ text: part.value, changed: true });
-      else if (part.added) right.push({ text: part.value, changed: true });
-      else {
-        left.push({ text: part.value, changed: false });
-        right.push({ text: part.value, changed: false });
+  // Diff the visible words. Split each side at both style and change boundaries.
+  function buildDiff(oldText: string, newText: string) {
+    const before = readInline(oldText);
+    const after = readInline(newText);
+    const parts = diffWordsWithSpace(before.text, after.text);
+    function side(source: typeof before, left: boolean) {
+      const runs = inlineRuns(source.text, source.spans);
+      const result: { text: string; styles: Inline[]; changed: boolean }[] = [];
+      let i = 0, offset = 0;
+      for (const part of parts) {
+        if (left ? part.added : part.removed) continue;
+        let remaining = part.value.length;
+        while (remaining > 0) {
+          const { text, styles } = runs[i];
+          const size = Math.min(remaining, text.length - offset);
+          result.push({ text: text.slice(offset, offset + size), styles, changed: !!(part.added || part.removed) });
+          remaining -= size;
+          offset += size;
+          if (offset === text.length) {
+            i++;
+            offset = 0;
+          }
+        }
       }
+      return result;
     }
-    return { left, right };
+    return { left: side(before, true), right: side(after, false) };
   }
 
   const compareDiff = $derived(mode === "compare" ? buildDiff(originalText, draftText) : null);
@@ -510,8 +359,8 @@
    * one, and reading two columns of prose side by side will not tell you
    * whether you managed it.
    */
-  const originalWords = $derived(countWords(originalText));
-  const draftWords = $derived(countWords(draftText));
+  const originalWords = $derived(countWords(readInline(originalText).text));
+  const draftWords = $derived(countWords(readInline(draftText).text));
   const wordDelta = $derived(draftWords - originalWords);
 
   const draftLengthNote = $derived(
@@ -538,7 +387,15 @@
     const id = migrateStateId(version.stateId);
     return HIGHLIGHT_STATES.find((state) => state.id === id);
   }
+  const originalRuns = $derived.by(() => {
+    const { text, spans } = readInline(originalText);
+    return inlineRuns(text, spans);
+  });
 </script>
+
+{#snippet styled(run: { text: string; styles: Inline[] })}
+  <span class:italic={run.styles.includes("italic")} class:bold={run.styles.includes("bold")} class:strike={run.styles.includes("strike")}>{run.text}</span>
+{/snippet}
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -576,20 +433,12 @@
     <!-- The words being replaced, folded away until asked for: in place means
          they are no longer on the page, and sometimes you need to see them. -->
     {#if showWas}
-      <div class="was">{originalText}</div>
+      <div class="was">
+        {#each originalRuns as run}{@render styled(run)}{/each}
+      </div>
     {/if}
 
-    <!-- Not `bind:value`: every change has to go through the undo trail, so
-         the box reads from it rather than writing straight past it. -->
-    <textarea
-      class="draft"
-      bind:this={draftBox}
-      value={draftText}
-      oninput={handleDraftInput}
-      onmouseup={showFormatBarSoon}
-      onkeyup={showFormatBarSoon}
-      placeholder={i18n.t.draft.placeholder}
-    ></textarea>
+    <div class="draft" bind:this={draftBox}></div>
 
     <div class="rail foot">
       <span class="tally">{i18n.t.draft.wordCount(draftWords)} · {draftLengthNote}</span>
@@ -612,7 +461,7 @@
         </div>
         <div class="band-text">
           {#each compareDiff.left as run, i (i)}
-            <span class:removed={run.changed}>{run.text}</span>
+            <span class:removed={run.changed}>{@render styled(run)}</span>
           {/each}
         </div>
       </div>
@@ -624,7 +473,7 @@
         </div>
         <div class="band-text">
           {#each compareDiff.right as run, i (i)}
-            <span class:added={run.changed}>{run.text}</span>
+            <span class:added={run.changed}>{@render styled(run)}</span>
           {/each}
         </div>
       </div>
@@ -668,7 +517,7 @@
           </div>
           <div class="band-text">
             {#each historyDiff.left as run, i (i)}
-              <span class:removed={run.changed}>{run.text}</span>
+              <span class:removed={run.changed}>{@render styled(run)}</span>
             {/each}
           </div>
         </div>
@@ -677,7 +526,7 @@
           <div class="band-label"><span>{i18n.t.draft.current}</span></div>
           <div class="band-text">
             {#each historyDiff.right as run, i (i)}
-              <span class:added={run.changed}>{run.text}</span>
+              <span class:added={run.changed}>{@render styled(run)}</span>
             {/each}
           </div>
         </div>
@@ -719,7 +568,7 @@
                 </span>
                 <span class="history-item-date">{formatTimestamp(version.createdAt)}</span>
               </span>
-              <span class="history-item-preview">{version.text.slice(0, 80)}</span>
+              <span class="history-item-preview">{readInline(version.text).text.slice(0, 80)}</span>
             </button>
           </li>
         {/each}
@@ -740,6 +589,10 @@
 {/if}
 
 <style>
+  .italic { font-style: italic; }
+  .bold { font-weight: bold; }
+  .strike { text-decoration: line-through; }
+
   /**
    * The passage's own place in the column, now holding the draft.
    *
@@ -893,11 +746,7 @@
   .draft {
     display: block;
     width: 100%;
-    /* Enough for a line or two when the passage is a fragment; everything
-       taller comes from fitHeight measuring the words. */
     min-height: 2.6em;
-    overflow: hidden;
-    resize: none;
     border: none;
     background: transparent;
     padding: 0;
@@ -910,7 +759,7 @@
     line-height: 1.75;
   }
 
-  .draft:focus {
+  .draft :global(.cm-editor.cm-focused) {
     outline: none;
   }
 
@@ -927,8 +776,8 @@
    * Written through `.cm-content` with !important purely to outrank that rule.
    * A plainer selector loses to it however it is spelled.
    */
-  :global(.cm-content) .draft::selection,
-  :global(.cm-content) .draft:focus::selection,
+  :global(.cm-content)  .draft :global(.cm-content *)::selection,
+  :global(.cm-content) .draft :global(.cm-content)::selection,
   :global(.cm-content) .slot .was::selection,
   :global(.cm-content) .slot .band-text::selection {
     background: var(--color-selection) !important;

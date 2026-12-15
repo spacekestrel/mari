@@ -14,7 +14,11 @@
   import { syntaxHighlighting, HighlightStyle } from "@codemirror/language";
   import { hideMarkers } from "$lib/hideMarkers";
   import { highlightTarget } from "$lib/highlightTarget";
-  import { keepEmphasisWhole } from "$lib/emphasisGuard";
+  import {
+    inlineStyles, insertStyles, markdownSlice, readInline, styledSlice,
+    styleActive, stylesChanged, toggleBlockStyle, toggleStyle,
+  } from "$lib/inlineStyles";
+  import { writeInline } from "$lib/inlineMarkdown";
   import { copyRichText, richCopy } from "$lib/richCopy";
   import { bookParagraphs } from "$lib/paragraphLayout";
   import { findInChapter } from "$lib/searchPanel";
@@ -31,13 +35,11 @@
   import { describeCut, findPutBackPosition } from "$lib/cuts";
   import {
     toggleInline,
-    toggleBlock,
     isInlineActive,
     isBlockActive,
     type Inline,
     type Block,
   } from "$lib/markdownFormat";
-  import { copyText } from "$lib/clipboard";
   import {
     clearHighlightById,
     createHighlightField,
@@ -269,7 +271,7 @@
     const sel = view.state.selection.main;
     const text = view.state.doc.toString();
     const inline = (["bold", "italic", "strike"] as Inline[]).filter((k) =>
-      isInlineActive(text, sel.from, sel.to, k),
+      plain ? isInlineActive(text, sel.from, sel.to, k) : styleActive(view!.state, k),
     );
     const block = (["heading1", "heading2", "quote"] as Block[]).find((k) =>
       isBlockActive(text, sel.head, k),
@@ -303,14 +305,17 @@
 
   function applyInline(kind: Inline) {
     if (!view) return;
-    const sel = view.state.selection.main;
-    const edit = toggleInline(view.state.doc.toString(), sel.from, sel.to, kind);
-    if (!edit) return;
     formatting = true;
-    view.dispatch({
-      changes: { from: edit.from, to: edit.to, insert: edit.insert },
-      selection: { anchor: edit.selectFrom, head: edit.selectTo },
-    });
+    if (plain) {
+      const sel = view.state.selection.main;
+      const edit = toggleInline(view.state.doc.toString(), sel.from, sel.to, kind);
+      if (edit) view.dispatch({
+        changes: { from: edit.from, to: edit.to, insert: edit.insert },
+        selection: { anchor: edit.selectFrom, head: edit.selectTo },
+      });
+    } else {
+      toggleStyle(view, kind);
+    }
     view.focus();
     formatting = false;
     // Synchronously, not in an animation frame: frames stop when the window
@@ -323,13 +328,8 @@
 
   function applyBlock(kind: Block) {
     if (!view) return;
-    const sel = view.state.selection.main;
-    const edit = toggleBlock(view.state.doc.toString(), sel.from, kind, sel.to);
     formatting = true;
-    view.dispatch({
-      changes: { from: edit.from, to: edit.to, insert: edit.insert },
-      selection: { anchor: edit.selectFrom, head: edit.selectTo },
-    });
+    toggleBlockStyle(view, kind);
     view.focus();
     formatting = false;
     // The bar stays up with the same words selected, so a heading can be
@@ -360,17 +360,12 @@
           // line of dialogue, a scene break), and watching the paragraph above
           // silently go bold is astonishing. `#` headings still work.
           markdown({
-            // Strikethrough is GFM, not commonmark, so the parser needs it
-            // added explicitly or `~~cut~~` stays as literal tildes.
-            //
-            // IndentedCode goes for the same reason as SetextHeading. Four
-            // spaces at the start of a line is Markdown's way of writing a
-            // code block, and a writer indenting a paragraph by hand has no
-            // idea they have done it: the whole line turns to code, and every
-            // marker in it, the asterisks around an italic word included,
-            // stops being formatting and appears in the prose. Fenced blocks,
-            // which you have to ask for with ```, still work.
-            extensions: [{ remove: ["SetextHeading", "IndentedCode"] }, Strikethrough],
+            // In chapters emphasis is already in the style field. Any stars
+            // left in the prose are literal, including ones the writer types.
+            extensions: [
+              { remove: ["SetextHeading", "IndentedCode"] },
+              plain ? Strikethrough : { remove: ["Emphasis"] },
+            ],
             // No list continuation on Enter. In a novel a line starting with a
             // dash is dialogue, not a bullet, and having Mari add another "- "
             // every time you break the line is worse than typing the odd list
@@ -381,7 +376,7 @@
           // Only in a `.mari` chapter. A `.md` file is Markdown the writer
           // opened as Markdown, so its syntax stays visible, and where the
           // markers can be seen, a space typed against one is deliberate.
-          ...(plain ? [] : [hideMarkers(), keepEmphasisWhole()]),
+          ...(plain ? [] : [hideMarkers()]),
         ];
   }
 
@@ -413,7 +408,37 @@
       Object.fromEntries(HIGHLIGHT_STATES.map((s) => [`.cm-highlight-${s.id}`, { backgroundColor: s.rgba }])),
     );
   }
-  let isLargeDoc = untrack(() => value).length > LARGE_DOC_THRESHOLD;
+  // No Markdown round trip for an untouched chapter. A save, the reading
+  // place and the passage metadata all share the same conversion after edits.
+  const opened = untrack(() => plain ? null : readInline(value));
+  const initialText = opened?.text ?? untrack(() => value);
+  let snapshot = opened;
+  function chapterSnapshot(state: EditorState) {
+    if (!snapshot) {
+      const { text, spans } = styledSlice(state, 0, state.doc.length);
+      snapshot = writeInline(text, spans);
+    }
+    return snapshot;
+  }
+
+  function content(state: EditorState) {
+    return opened ? chapterSnapshot(state).markdown : state.doc.toString();
+  }
+
+  function intoEditor<T extends { from: number; to: number }>(range: T): T {
+    return opened ? { ...range, from: opened.toText(range.from), to: opened.toText(range.to) } : range;
+  }
+
+  function intoFile<T extends { from: number; to: number }>(range: T): T {
+    if (!opened || !view) return range;
+    const saved = chapterSnapshot(view.state);
+    // Keep whole paragraphs whole, including their opening/closing markup.
+    const from = saved.toMarkdown(range.from, range.from > 0 && saved.text[range.from - 1] !== "\n");
+    const to = saved.toMarkdown(range.to, range.to === saved.text.length || saved.text[range.to] === "\n");
+    return { ...range, from, to };
+  }
+
+  let isLargeDoc = initialText.length > LARGE_DOC_THRESHOLD;
 
   // Serializing the whole document to a string is O(doc length); doing it on every
   // keystroke is what made typing scale badly with file size (fine at a few KB,
@@ -426,7 +451,7 @@
     syncTimeout = setTimeout(() => {
       syncTimeout = undefined;
       if (!view) return;
-      onChange(view.state.doc.toString());
+      onChange(content(view.state));
       scheduleMinimapDraw();
     }, 200);
   }
@@ -439,17 +464,17 @@
       clearTimeout(syncTimeout);
       syncTimeout = undefined;
     }
-    return view ? view.state.doc.toString() : value;
+    return view ? content(view.state) : value;
   }
 
   // Same one-time read as initialChunkHistory and initialChunkNotes below: the
   // field is seeded once when this instance is built, and every change after
   // that arrives as an effect.
-  const highlightField = createHighlightField(untrack(() => initialHighlights));
+  const highlightField = createHighlightField(untrack(() => initialHighlights.map(intoEditor)));
 
   function extractHighlights(): HighlightRange[] {
     if (!view) return [];
-    return readHighlights(view.state.field(highlightField), view.state.doc.length);
+    return readHighlights(view.state.field(highlightField), view.state.doc.length).map(intoFile);
   }
 
   // A single mark may be the only change before switching chapters.
@@ -461,11 +486,11 @@
     return extractHighlights();
   }
 
-  const workedField = createWorkedField(untrack(() => initialWorked));
+  const workedField = createWorkedField(untrack(() => initialWorked.map(intoEditor)));
 
   function extractWorked(): StoredWorked[] {
     if (!view) return [];
-    return readWorked(view.state.field(workedField), view.state.doc.length);
+    return readWorked(view.state.field(workedField), view.state.doc.length).map(intoFile);
   }
 
   function syncWorked() {
@@ -531,7 +556,10 @@
     // Asked for by screen position rather than worked out from the scroll
     // offset, so it stays right whatever the line heights are.
     const top = view.posAtCoords({ x: box.left + 8, y: box.top + 4 }, false);
-    return { cursor: view.state.selection.main.head, top };
+    const cursor = view.state.selection.main.head;
+    if (!opened) return { cursor, top };
+    const saved = chapterSnapshot(view.state);
+    return { cursor: saved.toMarkdown(cursor), top: saved.toMarkdown(top) };
   }
 
   function applyHighlight(stateId: string | null) {
@@ -849,7 +877,7 @@
       startPlacementMode(activeChunk);
       return;
     }
-    draftPanel = { chunk: activeChunk, originalText: view.state.sliceDoc(activeChunk.from, activeChunk.to) };
+    draftPanel = { chunk: activeChunk, originalText: markdownSlice(view.state, activeChunk.from, activeChunk.to) };
   }
 
   /**
@@ -882,7 +910,7 @@
       startPlacementMode(chunk);
       return true;
     }
-    draftPanel = { chunk, originalText: view.state.sliceDoc(chunk.from, chunk.to) };
+    draftPanel = { chunk, originalText: markdownSlice(view.state, chunk.from, chunk.to) };
     return true;
   }
 
@@ -896,6 +924,8 @@
   function handleDraftReplace(newText: string, keepState: string | null | "keep") {
     if (!view || !draftPanel) return;
     const { chunk, originalText } = draftPanel;
+    const replacement = readInline(newText);
+    const end = chunk.from + replacement.text.length;
 
     /**
      * Whether this passage earns a bracket in the margin. Judged on the
@@ -916,27 +946,25 @@
      * passage, and the bracket is only useful because it leads back to them.
      */
     view.dispatch({
-      changes: { from: chunk.from, to: chunk.to, insert: newText },
+      changes: { from: chunk.from, to: chunk.to, insert: replacement.text },
+      userEvent: "input.rewrite",
       effects: [
+        insertStyles(chunk.from, replacement),
         // Cleared in the same transaction as the replacement, so there's no
         // moment where the mark sits over half-replaced text.
-        ...(keepState === "keep" ? [] : [clearHighlightById.of(chunk.id)]),
+        clearHighlightById.of(chunk.id),
+        ...(keepState && end > chunk.from && (keepState !== "keep" || chunk.stateId)
+          ? [setHighlight.of({ from: chunk.from, to: end, stateId: keepState === "keep" ? chunk.stateId : keepState, id: chunk.id })]
+          : []),
         // Positions are the new wording's, which is what the document holds by
         // the time effects are applied.
-        ...(earnsBracket
-          ? [setWorked.of({ id: chunk.id, from: chunk.from, to: chunk.from + newText.length })]
+        ...(earnsBracket && end > chunk.from
+          ? [setWorked.of({ id: chunk.id, from: chunk.from, to: end })]
           : []),
       ],
     });
 
     if (earnsBracket) syncWorked();
-
-    if (keepState && keepState !== "keep") {
-      // The old mark is gone, so this is a fresh one over exactly the new
-      // wording, with the same id, so the passage keeps its draft history.
-      const to = chunk.from + newText.length;
-      view.dispatch({ effects: setHighlight.of({ from: chunk.from, to, stateId: keepState, id: chunk.id }) });
-    }
 
     recordChunkVersion(chunk.id, {
       id: crypto.randomUUID(),
@@ -1087,11 +1115,16 @@
       { from, to, insert: "" },
       { from: target, to: target, insert: text },
     ].sort((a, b) => a.from - b.from);
-    editorView.dispatch({ changes, effects: clearHighlightById.of(chunkId) });
+    const moved = styledSlice(editorView.state, from, to);
+    const destination = target > to ? target - (to - from) : target;
+    editorView.dispatch({
+      changes, userEvent: "input.move",
+      effects: [clearHighlightById.of(chunkId), insertStyles(destination, moved)],
+    });
 
     recordChunkVersion(chunkId, {
       id: crypto.randomUUID(),
-      text,
+      text: writeInline(moved.text, moved.spans).markdown,
       createdAt: new Date().toISOString(),
       kind: "moved",
       stateId,
@@ -1477,7 +1510,7 @@
 
   async function copyWholeDocument() {
     if (!view) return;
-    await copyRichText(view.state.doc.toString());
+    await copyRichText(content(view.state));
     copiedDocument = true;
     clearTimeout(copiedDocumentTimer);
     copiedDocumentTimer = setTimeout(() => (copiedDocument = false), 1500);
@@ -1491,6 +1524,7 @@
     if (!view) return;
     const cut = describeCut(view.state.doc.toString(), from, to);
     if (!cut) return; // nothing worth keeping in the selection
+    cut.text = markdownSlice(view.state, from, to);
 
     // Marks inside the removed range go with it; CodeMirror maps the rest.
     view.dispatch({
@@ -1515,14 +1549,15 @@
     if (!view) return;
     const at = findPutBackPosition(
       view.state.doc.toString(),
-      cut,
+      { ...cut, before: readInline(cut.before ?? "").text, after: readInline(cut.after ?? "").text },
       view.state.selection.main.head,
     );
 
+    const restored = readInline(cut.text);
     view.dispatch({
-      changes: { from: at, insert: cut.text },
-      selection: { anchor: at + cut.text.length },
-      effects: EditorView.scrollIntoView(at, { y: "center" }),
+      changes: { from: at, insert: restored.text },
+      selection: { anchor: at + restored.text.length },
+      effects: [insertStyles(at, restored), EditorView.scrollIntoView(at, { y: "center" })],
       annotations: notUndoable,
     });
     onCutsChange?.(cuts.filter((c) => c.id !== cut.id));
@@ -1623,9 +1658,10 @@
     view = new EditorView({
       parent: container,
       state: EditorState.create({
-        doc: value,
+        doc: initialText,
         extensions: [
           history(),
+          opened ? inlineStyles(opened.spans) : [],
           /**
            * The editor draws the cursor itself rather than leaving it to the
            * system. WebKitGTK, which is what the app runs on, sometimes fails
@@ -1635,7 +1671,7 @@
            */
           drawSelection(),
           keymap.of([...defaultKeymap, ...historyKeymap]),
-          languageCompartment.of(languageExtensions(value.length)),
+          languageCompartment.of(languageExtensions(initialText.length)),
           paragraphCompartment.of(paragraphExtensions(untrack(() => paragraphStyle.current))),
           // Outside the compartment above: copying formatted text doesn't need
           // the parser, so it shouldn't switch off with it in a long document.
@@ -1766,13 +1802,16 @@
             },
           }),
           EditorView.updateListener.of((update) => {
+            const restyled = stylesChanged(update);
+            if (update.docChanged || restyled) snapshot = null;
             if (update.docChanged || update.selectionSet) updateActiveChunk();
             if (formatBar && !formatting) {
               if (update.docChanged) formatBar = null;
               else if (update.selectionSet && update.state.selection.main.empty) formatBar = null;
             }
             if (update.docChanged || update.geometryChanged) updateCopyDocPos();
-            if (!update.docChanged) return;
+            if (restyled && !update.docChanged && formatBar) refreshFormatState();
+            if (!update.docChanged && !restyled) return;
             // A real edit while placement mode is armed reads as "the user moved
             // on". The move's own transaction already clears placementMode
             // before dispatch, so this is a no-op for that one specific update.
@@ -1873,8 +1912,10 @@
 
     const startAt = untrack(() => initialPosition);
     if (startAt) {
-      view.dispatch({ selection: { anchor: safePosition(startAt.cursor, view.state.doc.length) } });
-      scrollToPlace(startAt);
+      const cursor = opened?.toText(startAt.cursor) ?? startAt.cursor;
+      const top = opened?.toText(startAt.top ?? startAt.cursor) ?? startAt.top;
+      view.dispatch({ selection: { anchor: safePosition(cursor, view.state.doc.length) } });
+      scrollToPlace({ cursor, top });
     }
   });
 

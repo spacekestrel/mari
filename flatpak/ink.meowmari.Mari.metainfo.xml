@@ -93,6 +93,11 @@
   </requires>
 
   <releases>
+    <release version="0.6.7" date="2026-12-15">
+      <description>
+        <p>Keep italics, bold and strikethrough when editing, copying and rewriting passages. Compare drafts with formatting visible.</p>
+      </description>
+    </release>
     <release version="0.6.6" date="2026-12-14">
       <description>
         <ul>

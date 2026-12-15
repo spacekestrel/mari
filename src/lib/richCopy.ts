@@ -1,45 +1,32 @@
 import { renderMarkdown } from "./markdownHtml";
 import { copyText } from "./clipboard";
 import { htmlToMarkdown } from "./htmlToMarkdown";
+import { hasInlineStyles, markdownSlice, pasteInline } from "./inlineStyles";
 import { EditorView } from "@codemirror/view";
 import type { Extension } from "@codemirror/state";
 
-/**
- * Puts formatted text on the clipboard as well as the Markdown.
- *
- * A clipboard holds several versions of the same thing at once and each app
- * takes the one it understands. Mari writes two: the Markdown exactly as it
- * sits in the file, and an HTML rendering of it.
- *
- * So pasting into Word, Google Docs, an email or a web page gives real bold
- * and real headings, while pasting into Mari, a code editor or anything
- * expecting plain text still gives `**bold**` and nothing is invented.
- *
- * Without this, copying out of a `.mari` chapter pasted asterisks into Word,
- * which is a strange thing to hand someone when the editor is showing you
- * formatted prose.
- */
-
-/** The Markdown currently selected, ranges joined the way the editor joins them. */
-function selectedMarkdown(view: EditorView): string {
-  return view.state.selection.ranges
-    .filter((r) => !r.empty)
-    .map((r) => view.state.sliceDoc(r.from, r.to))
-    .join(view.state.lineBreak);
-}
+// An exact round trip, even for leading spaces and selections that cut
+// through a styled word. Other apps still get ordinary text and HTML.
+const MARI_MARKDOWN = "application/x-mari-markdown";
 
 function writeBothFlavours(event: ClipboardEvent, view: EditorView): boolean {
-  const markdown = selectedMarkdown(view);
-  if (!markdown || !event.clipboardData) return false;
+  const { state } = view;
+  const ranges = state.selection.ranges.filter((r) => !r.empty);
+  if (!ranges.length || !event.clipboardData) return false;
 
+  const markdown = ranges.map((r) => markdownSlice(state, r.from, r.to)).join(state.lineBreak);
   const html = renderMarkdown(markdown);
   if (!html) return false;
 
-  // Only now: up to this point the default copy would still have been correct,
-  // and preventing it without writing anything empties the clipboard.
-  event.preventDefault();
-  event.clipboardData.setData("text/plain", markdown);
+  const plain = ranges.map((r) => state.sliceDoc(r.from, r.to)).join(state.lineBreak);
+  event.clipboardData.setData("text/plain", plain);
   event.clipboardData.setData("text/html", html);
+  try {
+    event.clipboardData.setData(MARI_MARKDOWN, markdown);
+  } catch {
+    // Some webviews only accept the two standard formats.
+  }
+  event.preventDefault();
   return true;
 }
 
@@ -51,21 +38,29 @@ function writeBothFlavours(event: ClipboardEvent, view: EditorView): boolean {
  * throws the formatting away, so a bold sentence from Word arrives flat.
  */
 function pasteAsMarkdown(event: ClipboardEvent, view: EditorView): boolean {
-  const html = event.clipboardData?.getData("text/html");
-  if (!html) return false;
+  const data = event.clipboardData;
+  if (!data || view.state.readOnly) return false;
+  const rich = hasInlineStyles(view.state);
+  let markdown = data.getData(MARI_MARKDOWN);
+  if (!markdown) {
+    const html = data.getData("text/html");
+    // Let CodeMirror paste plain text literally, including typed asterisks.
+    if (!html) return false;
+    markdown = htmlToMarkdown(html, rich);
+    if (!markdown) return false;
 
-  const markdown = htmlToMarkdown(html);
-  if (!markdown) return false;
-
-  // Text copied from Mari itself already carries its Markdown in the plain
-  // flavour. Converting our own HTML back would work, but going through the
-  // original is exact, so prefer it when the two agree on the words.
-  const plain = event.clipboardData?.getData("text/plain") ?? "";
-  const sameWords = (a: string) => a.replace(/[^\p{L}\p{N}]+/gu, "").toLowerCase();
-  const insert = plain && sameWords(plain) === sameWords(markdown) ? plain : markdown;
+    // In a source file, keep the original spelling of Markdown and code.
+    // In a rich editor the same words can have very different formatting.
+    if (!rich) {
+      const plain = data.getData("text/plain");
+      const words = (s: string) => s.replace(/[^\p{L}\p{N}]+/gu, "").toLowerCase();
+      if (plain && words(plain) === words(markdown)) return false;
+    }
+  }
 
   event.preventDefault();
-  view.dispatch(view.state.replaceSelection(insert));
+  if (rich) pasteInline(view, markdown);
+  else view.dispatch(view.state.replaceSelection(markdown), { userEvent: "input.paste", scrollIntoView: true });
   return true;
 }
 
@@ -147,7 +142,9 @@ export function richCopy(): Extension {
       if (!writeBothFlavours(event, view)) return false;
       // preventDefault above stops the browser removing the text, so the cut
       // has to be made here or it would behave as a copy.
-      view.dispatch(view.state.replaceSelection(""));
+      if (!view.state.readOnly) {
+        view.dispatch(view.state.replaceSelection(""), { userEvent: "delete.cut", scrollIntoView: true });
+      }
       return true;
     },
     paste: (event, view) => pasteAsMarkdown(event, view),
