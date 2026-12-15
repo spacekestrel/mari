@@ -124,10 +124,11 @@
       doc: text,
       extensions: [
         editHistory(),
+        EditorView.editorAttributes.of({ class: "mari-draft" }),
         EditorView.theme({
           "&": { height: "auto", backgroundColor: "transparent" },
           ".cm-scroller": { font: "inherit", overflow: "visible", padding: "0" },
-          ".cm-content": { caretColor: "var(--color-text)", padding: "0", minHeight: "2.6em" },
+          ".cm-content": { margin: "0", maxWidth: "none", padding: "0", minHeight: "2.6em" },
           ".cm-line": { padding: "0" },
         }),
         inlineStyles(spans),
@@ -757,6 +758,13 @@
        little larger than the rest of the app, and this stands in its place. */
     font-size: 1em;
     line-height: 1.75;
+  }
+
+  /* The chapter hides the native caret on every descendant line because
+     it draws its own. The nested draft uses the native caret instead. */
+  .draft :global(.mari-draft .cm-content),
+  .draft :global(.mari-draft .cm-line) {
+    caret-color: var(--color-text) !important;
   }
 
   .draft :global(.cm-editor.cm-focused) {

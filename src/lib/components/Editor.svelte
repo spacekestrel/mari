@@ -1836,7 +1836,7 @@
               backgroundColor: "var(--color-bg)",
               color: "var(--color-text)",
             },
-            ".cm-scroller": {
+            "& > .cm-scroller": {
               fontFamily: "var(--font-prose)",
               fontWeight: "var(--font-prose-weight)",
               lineHeight: "1.75",
@@ -1848,7 +1848,7 @@
             // is nothing to duck under and no reason to start further down.
             // Reserving its height as well left a chapter's first line
             // stranded a long way below the top of the window.
-            ".cm-content": {
+            "& > .cm-scroller > .cm-content": {
               maxWidth: "66ch",
               margin: "0 auto",
               padding: "4rem 0",
@@ -2011,7 +2011,26 @@
     });
     syncProseBleed();
 
+    // The full-height draft and chapter share one viewport. Give wheel
+    // motion to the chapter before either editor starts anchoring a scroll.
+    const scroller = view.scrollDOM;
+    let remainder = 0;
+    function scrollRewrite(event: WheelEvent) {
+      if (!event.cancelable || event.defaultPrevented || event.ctrlKey || event.metaKey ||
+          event.shiftKey || event.altKey || !event.deltaY || Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
+      const unit = event.deltaMode === 1 ? (view?.defaultLineHeight || 32)
+        : event.deltaMode === 2 ? scroller.clientHeight : 1;
+      const delta = event.deltaY * unit + remainder;
+      const pixels = Math.trunc(delta);
+      remainder = delta - pixels;
+      event.preventDefault();
+      event.stopPropagation();
+      if (pixels) scroller.scrollTop += pixels;
+    }
+    scroller.addEventListener("wheel", scrollRewrite, { capture: true, passive: false });
+
     return () => {
+      scroller.removeEventListener("wheel", scrollRewrite, true);
       view?.dispatch({ effects: setDraftSlot.of(null) });
       unmount(app);
     };

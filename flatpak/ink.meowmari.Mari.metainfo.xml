@@ -93,6 +93,11 @@
   </requires>
 
   <releases>
+    <release version="0.6.8" date="2026-12-15">
+      <description>
+        <p>Keep undo and redo within the active editor. Restore the rewrite cursor and spacing, and improve scrolling through long drafts.</p>
+      </description>
+    </release>
     <release version="0.6.7" date="2026-12-15">
       <description>
         <p>Keep italics, bold and strikethrough when editing, copying and rewriting passages. Compare drafts with formatting visible.</p>

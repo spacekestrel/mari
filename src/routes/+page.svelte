@@ -953,6 +953,25 @@
     }
   }
 
+  // CodeMirror handles undo locally, including when its history is empty.
+  // After focus moves to a button or the page, WebKit can still offer an
+  // older page-wide edit. Never fall through to that history. Plain inputs
+  // (notes, titles, search) still need their own native editing commands.
+  function nativeTextField(target: EventTarget | null) {
+    return target instanceof HTMLTextAreaElement ||
+      (target instanceof HTMLInputElement && /^(text|search|email|url|tel|password|number)$/.test(target.type));
+  }
+
+  onMount(() => {
+    function guardHistory(event: InputEvent) {
+      if ((event.inputType === "historyUndo" || event.inputType === "historyRedo") &&
+          !nativeTextField(event.target)) event.preventDefault();
+    }
+    // Bubble so the active chapter or draft gets the command first.
+    window.addEventListener("beforeinput", guardHistory);
+    return () => window.removeEventListener("beforeinput", guardHistory);
+  });
+
   function onKeydown(e: KeyboardEvent) {
     if (e.key === "Escape" && distractionFree) {
       setFocusMode(false);
@@ -970,6 +989,14 @@
 
     const mod = e.ctrlKey || e.metaKey;
     if (!mod) return;
+
+    if (!e.altKey && !nativeTextField(e.target)) {
+      const key = /^[a-z]$/i.test(e.key) ? e.key.toUpperCase() : e.code.replace(/^Key/, "");
+      if (key === "Z" || (key === "Y" && !e.shiftKey)) {
+        e.preventDefault();
+        return;
+      }
+    }
 
     // Matched on the physical key rather than the character it produces. A
     // non-Latin layout reports Ctrl+S as "ы", and even on a Latin one holding
@@ -1384,7 +1411,7 @@
 
      Twice the nudge, because the prose is centred in whatever room is left:
      adding 2n on the left moves the middle by n. */
-  .distraction-free :global(.cm-scroller) {
+  .distraction-free :global(.cm-editor:not(.mari-draft) > .cm-scroller) {
     padding-left: calc(var(--prose-gutter, 1rem) + var(--focus-nudge, 0px) * 2);
   }
 

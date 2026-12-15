@@ -258,3 +258,67 @@ it("compares formatted words and saves both the replacement and the previous wor
     text: "**A draft**", history: { A: [{ text: "*Delete* me" }] },
   }));
 });
+
+it("scrolls the chapter both ways over a rewrite without moving the caret", async () => {
+  await start();
+  const chapterView = editor();
+  const scroller = chapterView.scrollDOM;
+  chapterView.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { altKey: true, key: "Enter", bubbles: true }));
+  await tick();
+  const draft = EditorView.findFromDOM(document.querySelector(".cm-draft-slot .cm-content")!)!;
+  const wheel = (target: HTMLElement, deltaY: number, ctrlKey = false) =>
+    target.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY, ctrlKey }));
+  scroller.scrollTop = 100;
+  expect(wheel(draft.contentDOM, 60)).toBe(false);
+  expect(scroller.scrollTop).toBe(160);
+  wheel(draft.contentDOM, -80);
+  expect(scroller.scrollTop).toBe(80);
+  wheel(scroller, 0.5);
+  wheel(scroller, 0.5);
+  expect(scroller.scrollTop).toBe(81);
+  expect(wheel(draft.contentDOM, 50, true)).toBe(true);
+  expect(draft.scrollDOM.scrollTop).toBe(0);
+  expect(draft.state.selection.main.head).toBe(0);
+  draft.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  await tick();
+  expect(wheel(scroller, 20)).toBe(true);
+});
+
+it("stops repeated undo at the current chapter and blocks page history after focus moves", async () => {
+  await start();
+  editor().dispatch({ changes: { from: 0, insert: "First chapter only" } });
+  await open(second);
+  const view = editor();
+  view.focus();
+  view.dispatch({ changes: { from: 0, insert: "Second edit " } });
+  function press(target: HTMLElement, key = "z", code = "KeyZ", shiftKey = false) {
+    return target.dispatchEvent(new KeyboardEvent("keydown", {
+      key, code, ctrlKey: true, repeat: true, shiftKey, bubbles: true, cancelable: true,
+    }));
+  }
+  function historyEvent(target: HTMLElement, inputType: string) {
+    return target.dispatchEvent(new InputEvent("beforeinput", { inputType, bubbles: true, cancelable: true }));
+  }
+  for (let i = 0; i < 100; i++) expect(press(view.contentDOM)).toBe(false);
+  expect(view.state.doc.toString()).toBe("Same words");
+  expect(historyEvent(view.contentDOM, "historyRedo")).toBe(false);
+  expect(view.state.doc.toString()).toBe("Second edit Same words");
+  expect(historyEvent(view.contentDOM, "historyUndo")).toBe(false);
+  const button = document.querySelector("button")!;
+  button.focus();
+  expect(press(button)).toBe(false);
+  expect(press(button, "я")).toBe(false);
+  expect(press(button, "Z", "KeyZ", true)).toBe(false);
+  expect(press(button, "y", "KeyY")).toBe(false);
+  expect(historyEvent(document.body, "historyUndo")).toBe(false);
+  expect(historyEvent(button, "historyRedo")).toBe(false);
+  expect(view.state.doc.toString()).toBe("Same words");
+  const note = document.createElement("textarea");
+  document.body.append(note);
+  try {
+    expect(press(note)).toBe(true);
+    expect(historyEvent(note, "historyUndo")).toBe(true);
+  } finally {
+    note.remove();
+  }
+});
