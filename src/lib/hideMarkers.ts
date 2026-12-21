@@ -1,4 +1,5 @@
 import { Decoration, ViewPlugin, EditorView, type DecorationSet } from "@codemirror/view";
+import { draftSlotAt } from "./draftSlot";
 import { syntaxTree } from "@codemirror/language";
 import type { EditorState, Extension } from "@codemirror/state";
 
@@ -78,6 +79,7 @@ interface Built {
 }
 
 function buildDecorations(state: EditorState, view: EditorView): Built {
+  const slot = draftSlotAt(state);
   const hidden: { from: number; to: number; value: Decoration }[] = [];
   const lines: { from: number; to: number; value: Decoration }[] = [];
 
@@ -86,6 +88,9 @@ function buildDecorations(state: EditorState, view: EditorView): Built {
       from,
       to,
       enter: (node) => {
+        // A hidden heading or quote marker at the start of the passage
+        // would compete with the whole-panel replacement at that offset.
+        if (slot && node.from >= slot.from && node.to <= slot.to && node.name !== "Document") return false;
         if (node.name === "ATXHeading1") {
           lines.push({
             from: state.doc.lineAt(node.from).from,
@@ -140,10 +145,13 @@ export function hideMarkers(): Extension {
       update(update: {
         docChanged: boolean;
         viewportChanged: boolean;
+        startState: EditorState;
         view: EditorView;
         state: EditorState;
       }) {
-        if (update.docChanged || update.viewportChanged) {
+        const before = draftSlotAt(update.startState);
+        const after = draftSlotAt(update.state);
+        if (update.docChanged || update.viewportChanged || before?.from !== after?.from || before?.to !== after?.to) {
           this.built = buildDecorations(update.state, update.view);
         }
       }

@@ -4,7 +4,7 @@
   import { EditorView, keymap, placeholder } from "@codemirror/view";
   import { history as editHistory, redo, standardKeymap, undo } from "@codemirror/commands";
   import { diffWordsWithSpace } from "diff";
-  import { inlineRuns } from "$lib/inlineMarkdown";
+  import { displayProse, type DisplayRun } from "$lib/inlineMarkdown";
   import Icon from "./Icon.svelte";
   import type { ChunkVersion } from "$lib/chunkHistory";
   import { countWords } from "$lib/wordcount";
@@ -12,8 +12,10 @@
   import { i18n, highlightLabel } from "$lib/i18n.svelte";
   import FormatBar from "./FormatBar.svelte";
   import { isBlockActive, type Block, type Inline } from "$lib/markdownFormat";
+  import { proseLanguage } from "$lib/proseLanguage";
   import { richCopy } from "$lib/richCopy";
   import {
+    preserveFormatSelection,
     inlineStyles,
     markdownSlice,
     readInline,
@@ -124,6 +126,8 @@
       doc: text,
       extensions: [
         editHistory(),
+        preserveFormatSelection,
+        proseLanguage(),
         EditorView.editorAttributes.of({ class: "mari-draft" }),
         EditorView.theme({
           "&": { height: "auto", backgroundColor: "transparent" },
@@ -193,7 +197,7 @@
   let formatActive = $state<{ inline: Inline[]; block: Block | null }>({ inline: [], block: null });
 
   function positionFormatBar(view: EditorView) {
-    if (!view.hasFocus || view.state.selection.main.empty) {
+    if (view.root.activeElement !== view.contentDOM || view.state.selection.main.empty) {
       formatBar = null;
       return;
     }
@@ -201,7 +205,7 @@
       key: positionFormatBar,
       read() {
         const selection = window.getSelection();
-        if (!view.hasFocus || !selection?.rangeCount || selection.isCollapsed) return null;
+        if (view.root.activeElement !== view.contentDOM || !selection?.rangeCount || selection.isCollapsed) return null;
         const rect = selection.getRangeAt(0).getBoundingClientRect();
         if (!rect.height || rect.bottom < 0 || rect.top > window.innerHeight) return null;
         const boundary = Math.max(8, view.dom.getBoundingClientRect().top);
@@ -323,20 +327,20 @@
 
   // Diff the visible words. Split each side at both style and change boundaries.
   function buildDiff(oldText: string, newText: string) {
-    const before = readInline(oldText);
-    const after = readInline(newText);
+    const before = displayProse(oldText);
+    const after = displayProse(newText);
     const parts = diffWordsWithSpace(before.text, after.text);
     function side(source: typeof before, left: boolean) {
-      const runs = inlineRuns(source.text, source.spans);
-      const result: { text: string; styles: Inline[]; changed: boolean }[] = [];
+      const runs = source.runs;
+      const result: (DisplayRun & { changed: boolean })[] = [];
       let i = 0, offset = 0;
       for (const part of parts) {
         if (left ? part.added : part.removed) continue;
         let remaining = part.value.length;
         while (remaining > 0) {
-          const { text, styles } = runs[i];
+          const { text, styles, block } = runs[i];
           const size = Math.min(remaining, text.length - offset);
-          result.push({ text: text.slice(offset, offset + size), styles, changed: !!(part.added || part.removed) });
+          result.push({ text: text.slice(offset, offset + size), styles, block, changed: !!(part.added || part.removed) });
           remaining -= size;
           offset += size;
           if (offset === text.length) {
@@ -388,14 +392,16 @@
     const id = migrateStateId(version.stateId);
     return HIGHLIGHT_STATES.find((state) => state.id === id);
   }
-  const originalRuns = $derived.by(() => {
-    const { text, spans } = readInline(originalText);
-    return inlineRuns(text, spans);
-  });
+  const originalRuns = $derived(displayProse(originalText).runs);
 </script>
 
-{#snippet styled(run: { text: string; styles: Inline[] })}
-  <span class:italic={run.styles.includes("italic")} class:bold={run.styles.includes("bold")} class:strike={run.styles.includes("strike")}>{run.text}</span>
+{#snippet styled(run: DisplayRun)}
+  <span
+    class:heading={run.block === "heading1"}
+    class:subheading={run.block === "heading2"}
+    class:italic={run.block === "quote" || run.styles.includes("italic")}
+    class:bold={run.styles.includes("bold")}
+    class:strike={run.styles.includes("strike")}>{run.text}</span>
 {/snippet}
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -569,7 +575,7 @@
                 </span>
                 <span class="history-item-date">{formatTimestamp(version.createdAt)}</span>
               </span>
-              <span class="history-item-preview">{readInline(version.text).text.slice(0, 80)}</span>
+              <span class="history-item-preview">{displayProse(version.text).text.slice(0, 80)}</span>
             </button>
           </li>
         {/each}
@@ -585,11 +591,13 @@
     active={formatActive}
     onInline={applyInline}
     onBlock={applyBlock}
-    boundary={draftBox?.getBoundingClientRect().top ?? 8}
+    boundary={formatBar.boundary}
   />
 {/if}
 
 <style>
+  .heading { font-size: 1.5em; font-weight: 700; }
+  .subheading { font-size: 1.25em; font-weight: 700; }
   .italic { font-style: italic; }
   .bold { font-weight: bold; }
   .strike { text-decoration: line-through; }

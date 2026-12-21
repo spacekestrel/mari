@@ -1,5 +1,5 @@
 import { parser, Strikethrough } from "@lezer/markdown";
-import type { Inline } from "./markdownFormat";
+import type { Inline, Block } from "./markdownFormat";
 
 export interface StyleSpan {
   from: number;
@@ -119,6 +119,45 @@ function printable(text: string, spans: StyleSpan[]) {
     }
   }
   return normalizeSpans(result);
+}
+
+export interface DisplayRun {
+  text: string;
+  styles: Inline[];
+  block?: Block;
+}
+
+/** For read-only draft views, split at block markers as well as inline
+ * boundaries. Only remove punctuation identified by the Markdown grammar. */
+export function displayProse(markdown: string) {
+  const { text, spans, toText } = readInline(markdown);
+  const runs: DisplayRun[] = [];
+  const prefixes = new Map<number, { end: number; block: Block }>();
+  if (/^(?:#{1,2}|>) /m.test(markdown)) prose.parse(markdown).iterate({
+    enter({ name, from, to }) {
+      if (name !== "HeaderMark" && name !== "QuoteMark") return;
+      if (from && markdown[from - 1] !== "\n") return;
+      if (markdown[to] !== " " || to - from > 2) return;
+      const block = name === "QuoteMark" ? "quote" : to - from === 2 ? "heading2" : "heading1";
+      prefixes.set(toText(from), { end: toText(to + 1), block });
+    },
+  });
+  let pos = 0, skip = 0;
+  let block: Block | undefined;
+  for (const run of inlineRuns(text, spans)) {
+    for (const part of run.text.split(/(?<=\n)/)) {
+      const prefix = prefixes.get(pos);
+      if (prefix) {
+        skip = prefix.end;
+        block = prefix.block;
+      }
+      const visible = part.slice(Math.max(0, skip - pos));
+      if (visible) runs.push({ text: visible, styles: run.styles, block });
+      if (part.endsWith("\n")) block = undefined;
+      pos += part.length;
+    }
+  }
+  return { runs, text: runs.map(run => run.text).join("") };
 }
 
 /** Split only at a change of style, not once per character. */

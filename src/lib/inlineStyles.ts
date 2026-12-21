@@ -11,7 +11,7 @@ export { readInline, type StyleSpan };
 
 const marks = {
   italic: Decoration.mark({ tagName: "em", kind: "italic" }),
-  bold: Decoration.mark({ tagName: "strong", kind: "bold" }),
+  bold: Decoration.mark({ tagName: "strong", kind: "bold", attributes: { style: "font-weight: 700" } }),
   strike: Decoration.mark({ tagName: "del", kind: "strike" }),
 };
 
@@ -144,6 +144,38 @@ export function styleActive(state: EditorState, kind: Inline) {
   return styled && !state.sliceDoc(pos, to).trim();
 }
 
+// WebKit can collapse a selection at either endpoint after replacing
+// selected text nodes with styled ones. Allow for selectionchange arriving
+// on either side of the next paint. New input immediately ends the guard.
+export const preserveFormatSelection = EditorView.updateListener.of(update => {
+  if (!update.transactions.some(tr => tr.isUserEvent("format"))) return;
+  const { view, state: { doc, selection } } = update;
+  const { from, to } = selection.main;
+  if (from === to) return;
+
+  const win = view.dom.ownerDocument.defaultView!;
+  const events = ["pointerdown", "keydown", "beforeinput", "blur"];
+  let frame = win.requestAnimationFrame(() => {
+    restore();
+    frame = win.requestAnimationFrame(() => {
+      cancel();
+      restore();
+    });
+  });
+  function cancel() {
+    win.cancelAnimationFrame(frame);
+    for (const type of events) win.removeEventListener(type, cancel, true);
+  }
+  function restore() {
+    if (!view.dom.isConnected || !view.hasFocus || view.state.doc !== doc) return;
+    const current = view.state.selection.main;
+    if (current.empty && (current.head === from || current.head === to)) {
+      view.dispatch({ selection, userEvent: "select.format" });
+    }
+  }
+  for (const type of events) win.addEventListener(type, cancel, true);
+});
+
 export function toggleStyle(view: EditorView, kind: Inline) {
   const { state } = view;
   const { from, to } = state.selection.main;
@@ -173,7 +205,9 @@ export function toggleBlockStyle(view: EditorView, kind: Block) {
   const insert = edit.insert.slice(0, edit.insert.length - old.length + prefix);
   view.dispatch({
     changes: { from: edit.from, to: edit.from + prefix, insert },
-    selection: { anchor: edit.selectFrom, head: edit.selectTo },
+    selection: view.state.selection.main.anchor === from
+      ? { anchor: edit.selectFrom, head: edit.selectTo }
+      : { anchor: edit.selectTo, head: edit.selectFrom },
     userEvent: "format.block",
   });
 }

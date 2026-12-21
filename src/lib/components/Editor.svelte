@@ -10,12 +10,10 @@
   } from "@codemirror/view";
   import { EditorState, StateField, StateEffect, Compartment, Transaction, type Range } from "@codemirror/state";
   import { defaultKeymap, history, historyKeymap, redo, selectAll, undo } from "@codemirror/commands";
-  import { markdown } from "@codemirror/lang-markdown";
-  import { syntaxHighlighting, HighlightStyle } from "@codemirror/language";
-  import { hideMarkers } from "$lib/hideMarkers";
+  import { proseLanguage } from "$lib/proseLanguage";
   import { highlightTarget } from "$lib/highlightTarget";
   import {
-    inlineStyles, insertStyles, markdownSlice, readInline, styledSlice,
+    preserveFormatSelection, inlineStyles, insertStyles, markdownSlice, readInline, styledSlice,
     styleActive, stylesChanged, toggleBlockStyle, toggleStyle,
   } from "$lib/inlineStyles";
   import { writeInline } from "$lib/inlineMarkdown";
@@ -23,8 +21,6 @@
   import { bookParagraphs } from "$lib/paragraphLayout";
   import { findInChapter } from "$lib/searchPanel";
   import { paragraphStyle } from "$lib/paragraphStyle.svelte";
-  import { tags } from "@lezer/highlight";
-  import { Strikethrough } from "@lezer/markdown";
   import ContextMenu, { type ContextMenuItem } from "./ContextMenu.svelte";
   import FormatBar from "./FormatBar.svelte";
   import DraftPanel from "./DraftPanel.svelte";
@@ -131,27 +127,6 @@
     /** Fired as the writer moves through the chapter, so the place can be kept. */
     onPlaceChange?: () => void;
   }
-
-  // Subtle, prose-first styling: markup characters recede, emphasis reads naturally.
-  const proseHighlightStyle = HighlightStyle.define([
-    { tag: tags.heading, fontWeight: "600" },
-    // Once the `#` characters are hidden, nothing but size separates a
-    // chapter title from a scene heading.
-    { tag: tags.heading1, fontWeight: "700", fontSize: "1.5em", lineHeight: "1.3" },
-    { tag: tags.heading2, fontWeight: "700", fontSize: "1.25em", lineHeight: "1.35" },
-    { tag: tags.heading3, fontWeight: "600", fontSize: "1.1em" },
-    { tag: tags.strong, fontWeight: "700" },
-    { tag: tags.emphasis, fontStyle: "italic" },
-    { tag: tags.strikethrough, textDecoration: "line-through" },
-    { tag: tags.link, color: "var(--color-accent)", textDecoration: "underline" },
-    { tag: tags.url, color: "var(--color-accent)" },
-    { tag: tags.monospace, fontFamily: "ui-monospace, monospace", color: "var(--color-text-muted)" },
-    // Full-strength text: the rule down the left already says it's a quote,
-    // and greying it makes quoted prose harder to read than the rest.
-    { tag: tags.quote, fontStyle: "italic" },
-    { tag: tags.processingInstruction, color: "var(--color-text-muted)" },
-    { tag: tags.contentSeparator, color: "var(--color-text-muted)" },
-  ]);
 
   let {
     value,
@@ -312,6 +287,7 @@
       if (edit) view.dispatch({
         changes: { from: edit.from, to: edit.to, insert: edit.insert },
         selection: { anchor: edit.selectFrom, head: edit.selectTo },
+        userEvent: "format.inline",
       });
     } else {
       toggleStyle(view, kind);
@@ -352,32 +328,7 @@
   const LARGE_DOC_THRESHOLD = 500_000;
   const languageCompartment = new Compartment();
   function languageExtensions(size: number) {
-    return size > LARGE_DOC_THRESHOLD
-      ? []
-      : [
-          // Markdown lets a line of dashes under a paragraph turn it into a
-          // heading. A novelist types dashes constantly (starting a list, a
-          // line of dialogue, a scene break), and watching the paragraph above
-          // silently go bold is astonishing. `#` headings still work.
-          markdown({
-            // In chapters emphasis is already in the style field. Any stars
-            // left in the prose are literal, including ones the writer types.
-            extensions: [
-              { remove: ["SetextHeading", "IndentedCode"] },
-              plain ? Strikethrough : { remove: ["Emphasis"] },
-            ],
-            // No list continuation on Enter. In a novel a line starting with a
-            // dash is dialogue, not a bullet, and having Mari add another "- "
-            // every time you break the line is worse than typing the odd list
-            // marker yourself.
-            addKeymap: false,
-          }),
-          syntaxHighlighting(proseHighlightStyle),
-          // Only in a `.mari` chapter. A `.md` file is Markdown the writer
-          // opened as Markdown, so its syntax stays visible, and where the
-          // markers can be seen, a space typed against one is deliberate.
-          ...(plain ? [] : [hideMarkers()]),
-        ];
+    return size > LARGE_DOC_THRESHOLD ? [] : proseLanguage(plain);
   }
 
   // Paragraph layout has its own compartment so switching between web and
@@ -1661,6 +1612,7 @@
         doc: initialText,
         extensions: [
           history(),
+          preserveFormatSelection,
           opened ? inlineStyles(opened.spans) : [],
           /**
            * The editor draws the cursor itself rather than leaving it to the
@@ -1810,6 +1762,7 @@
               else if (update.selectionSet && update.state.selection.main.empty) formatBar = null;
             }
             if (update.docChanged || update.geometryChanged) updateCopyDocPos();
+            if (update.transactions.some(tr => tr.isUserEvent("select.format"))) showFormatBar();
             if (restyled && !update.docChanged && formatBar) refreshFormatState();
             if (!update.docChanged && !restyled) return;
             // A real edit while placement mode is armed reads as "the user moved

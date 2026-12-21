@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { markdownSlice, toggleStyle } from "$lib/inlineStyles";
+import { markdownSlice, toggleBlockStyle, toggleStyle } from "$lib/inlineStyles";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { mount, tick, unmount } from "svelte";
 import { EditorView } from "@codemirror/view";
@@ -359,4 +359,34 @@ it("ends a missed mouse release when scrolling over Compare without clearing sel
   } finally {
     document.removeEventListener("mousemove", stop);
   }
+});
+
+it("edits a heading in Rewrite, compares it without hashes, and restores the formatted draft", async () => {
+  files.set(first, packMariBundle({
+    text: "# Old title", drafts: { A: "A new title" }, notes: {}, history: {},
+    highlights: [{ id: "A", from: 0, to: 11, stateId: "rewrite" }],
+  }));
+  await start();
+  const chapter = editor();
+  chapter.dispatch({ selection: { anchor: 3 } });
+  chapter.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { altKey: true, key: "Enter", bubbles: true }));
+  await tick();
+  const draft = EditorView.findFromDOM(document.querySelector(".cm-draft-slot .cm-content")!)!;
+  draft.dispatch({ selection: { anchor: 2, head: 5 } });
+  toggleStyle(draft, "bold");
+  toggleBlockStyle(draft, "heading1");
+  expect(draft.contentDOM.querySelector(".cm-chapter-title")?.textContent).toBe("A new title");
+  expect(markdownSlice(draft.state)).toBe("# A **new** title");
+  document.querySelector<HTMLButtonElement>(".cm-draft-slot .btn.go")!.click();
+  await tick();
+  for (const side of ["old", "new"]) {
+    const band = document.querySelector(".cm-draft-slot ." + side + " .band-text")!;
+    expect(band.textContent).not.toContain("#");
+    expect(band.querySelector(".heading")).toBeTruthy();
+  }
+  expect(document.querySelector(".cm-draft-slot .new .bold")?.textContent).toBe("new");
+  document.querySelector<HTMLButtonElement>(".cm-draft-slot .btn.go")!.click();
+  await tick();
+  expect(markdownSlice(chapter.state)).toBe("# A **new** title");
+  expect(chapter.contentDOM.querySelector(".cm-chapter-title")?.textContent).toBe("A new title");
 });
