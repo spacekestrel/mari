@@ -2011,26 +2011,39 @@
     });
     syncProseBleed();
 
-    // The full-height draft and chapter share one viewport. Give wheel
-    // motion to the chapter before either editor starts anchoring a scroll.
+    // WebKit owns the entire gesture. Restoring scrollTop here would
+    // reverse native diagonal motion as the dominant axis changes.
     const scroller = view.scrollDOM;
-    let remainder = 0;
-    function scrollRewrite(event: WheelEvent) {
-      if (!event.cancelable || event.defaultPrevented || event.ctrlKey || event.metaKey ||
-          event.shiftKey || event.altKey || !event.deltaY || Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
-      const unit = event.deltaMode === 1 ? (view?.defaultLineHeight || 32)
-        : event.deltaMode === 2 ? scroller.clientHeight : 1;
-      const delta = event.deltaY * unit + remainder;
-      const pixels = Math.trunc(delta);
-      remainder = delta - pixels;
-      event.preventDefault();
-      event.stopPropagation();
-      if (pixels) scroller.scrollTop += pixels;
+    // CodeMirror keeps scrolling at the drag edge until its document
+    // listener sees mouseup or a move with no buttons. A release outside
+    // the window can be missed, even after switching to Compare.
+    let selecting = false;
+    function beginSelection(event: MouseEvent) {
+      if (event.button === 0) selecting = true;
     }
-    scroller.addEventListener("wheel", scrollRewrite, { capture: true, passive: false });
+    function endSelection(event: MouseEvent) {
+      if (!(event.buttons & 1)) selecting = false;
+    }
+    function endMissedDrag(event: WheelEvent) {
+      if (selecting && event.buttons === 0) {
+        selecting = false;
+        // Deliver only the missing button state to document listeners.
+        // A synthetic click or mouseup could activate a control.
+        document.dispatchEvent(new MouseEvent("mousemove", {
+          clientX: event.clientX, clientY: event.clientY, buttons: 0,
+        }));
+      }
+    }
+    scroller.addEventListener("mousedown", beginSelection, true);
+    document.addEventListener("mouseup", endSelection);
+    document.addEventListener("mousemove", endSelection);
+    scroller.addEventListener("wheel", endMissedDrag, { capture: true, passive: true });
 
     return () => {
-      scroller.removeEventListener("wheel", scrollRewrite, true);
+      scroller.removeEventListener("mousedown", beginSelection, true);
+      document.removeEventListener("mouseup", endSelection);
+      document.removeEventListener("mousemove", endSelection);
+      scroller.removeEventListener("wheel", endMissedDrag, true);
       view?.dispatch({ effects: setDraftSlot.of(null) });
       unmount(app);
     };

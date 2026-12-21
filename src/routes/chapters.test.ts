@@ -259,31 +259,6 @@ it("compares formatted words and saves both the replacement and the previous wor
   }));
 });
 
-it("scrolls the chapter both ways over a rewrite without moving the caret", async () => {
-  await start();
-  const chapterView = editor();
-  const scroller = chapterView.scrollDOM;
-  chapterView.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { altKey: true, key: "Enter", bubbles: true }));
-  await tick();
-  const draft = EditorView.findFromDOM(document.querySelector(".cm-draft-slot .cm-content")!)!;
-  const wheel = (target: HTMLElement, deltaY: number, ctrlKey = false) =>
-    target.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY, ctrlKey }));
-  scroller.scrollTop = 100;
-  expect(wheel(draft.contentDOM, 60)).toBe(false);
-  expect(scroller.scrollTop).toBe(160);
-  wheel(draft.contentDOM, -80);
-  expect(scroller.scrollTop).toBe(80);
-  wheel(scroller, 0.5);
-  wheel(scroller, 0.5);
-  expect(scroller.scrollTop).toBe(81);
-  expect(wheel(draft.contentDOM, 50, true)).toBe(true);
-  expect(draft.scrollDOM.scrollTop).toBe(0);
-  expect(draft.state.selection.main.head).toBe(0);
-  draft.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-  await tick();
-  expect(wheel(scroller, 20)).toBe(true);
-});
-
 it("stops repeated undo at the current chapter and blocks page history after focus moves", async () => {
   await start();
   editor().dispatch({ changes: { from: 0, insert: "First chapter only" } });
@@ -320,5 +295,68 @@ it("stops repeated undo at the current chapter and blocks page history after foc
     expect(historyEvent(note, "historyUndo")).toBe(true);
   } finally {
     note.remove();
+  }
+});
+
+it("leaves vertical and diagonal touchpad movement to the browser with a whole draft selected", async () => {
+  const text = "Long passage.\n".repeat(100);
+  files.set(first, packMariBundle({
+    text, drafts: { A: text }, history: {}, notes: {},
+    highlights: [{ id: "A", from: 0, to: text.length, stateId: "rewrite" }],
+  }));
+  await start();
+  const chapter = editor();
+  const scroller = chapter.scrollDOM;
+  chapter.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { altKey: true, key: "Enter", bubbles: true }));
+  await tick();
+  const draft = EditorView.findFromDOM(document.querySelector(".cm-draft-slot .cm-content")!)!;
+  draft.dispatch({ selection: { anchor: 0, head: text.length } });
+  const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+  await frame();
+  await frame();
+  scroller.scrollTop = 500;
+  for (const [deltaX, deltaY] of [[0, 31], [37, 31], [0, -31], [-37, -31]]) {
+    const start = scroller.scrollTop;
+    const event = new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaX, deltaY });
+    expect(draft.contentDOM.dispatchEvent(event)).toBe(true);
+    expect(scroller.scrollTop).toBe(start);
+    // jsdom has no native scrolling. Apply the browser's movement and
+    // check that no pending layout callback rewinds it on the next frame.
+    scroller.scrollTop += deltaY;
+    scroller.dispatchEvent(new Event("scroll"));
+    await frame();
+    expect(scroller.scrollTop).toBe(start + deltaY);
+    expect(draft.state.selection.main.from).toBe(0);
+    expect(draft.state.selection.main.to).toBe(text.length);
+  }
+});
+
+it("ends a missed mouse release when scrolling over Compare without clearing selected words", async () => {
+  await start();
+  const chapter = editor();
+  chapter.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { altKey: true, key: "Enter", bubbles: true }));
+  await tick();
+  document.querySelector<HTMLButtonElement>(".cm-draft-slot .btn.go")!.click();
+  await tick();
+  const band = document.querySelector<HTMLElement>(".cm-draft-slot .old .band-text")!;
+  band.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, buttons: 1 }));
+  window.getSelection()!.selectAllChildren(band);
+  const selected = window.getSelection()!.toString();
+  expect(selected).toBe("Delete me");
+  const stop = vi.fn();
+  document.addEventListener("mousemove", stop);
+  try {
+    chapter.scrollDOM.scrollTop = 500;
+    const wheel = (buttons: number, deltaY: number) =>
+      band.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, buttons, deltaY }));
+    expect(wheel(1, 10)).toBe(true);
+    expect(stop).not.toHaveBeenCalled();
+    expect(wheel(0, -150)).toBe(true);
+    expect(wheel(0, 100)).toBe(true);
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(chapter.scrollDOM.scrollTop).toBe(500);
+    expect(window.getSelection()!.toString()).toBe(selected);
+  } finally {
+    document.removeEventListener("mousemove", stop);
   }
 });
